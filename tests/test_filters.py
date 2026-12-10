@@ -46,6 +46,7 @@ def test_test_pattern_source_returns_frame():
 
 def test_video_file_source_reads_frames(tmp_path):
     import shutil
+    import time
     import subprocess
 
     import pytest
@@ -62,7 +63,12 @@ def test_video_file_source_reads_frames(tmp_path):
     )
     source = VideoFileSource(str(video), width=160, height=120)
     try:
-        frame = source.read()
+        frame = None
+        for _ in range(100):
+            frame = source.read()
+            if frame is not None:
+                break
+            time.sleep(0.05)
     finally:
         source.close()
     assert frame.shape == (120, 160, 3)

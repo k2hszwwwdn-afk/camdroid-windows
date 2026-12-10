@@ -6,6 +6,7 @@ subclass of FrameSource, and nothing else needs to change.
 
 import glob
 import subprocess
+import threading
 import time
 from abc import ABC, abstractmethod
 
@@ -70,19 +71,32 @@ class FFmpegSource(FrameSource):
             self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
         except FileNotFoundError as exc:
             raise RuntimeError("ffmpeg is not installed") from exc
+        self._latest: np.ndarray | None = None
+        self._lock = threading.Lock()
+        self._reader = threading.Thread(target=self._read_loop, daemon=True)
+        self._reader.start()
+
+    def _read_loop(self) -> None:
+        """Keep only the newest frame so a slow consumer never stalls the stream."""
+        stdout = self._proc.stdout
+        while stdout is not None:
+            data = stdout.read(self._frame_bytes)
+            if len(data) != self._frame_bytes:
+                return
+            frame = np.frombuffer(data, dtype=np.uint8).reshape(self.height, self.width, 3)
+            with self._lock:
+                self._latest = frame
 
     def read(self) -> np.ndarray | None:
-        if self._proc.stdout is None:
-            return None
-        data = self._proc.stdout.read(self._frame_bytes)
-        if len(data) != self._frame_bytes:
-            return None
-        return np.frombuffer(data, dtype=np.uint8).reshape(self.height, self.width, 3)
+        with self._lock:
+            return self._latest
 
     def close(self) -> None:
         if self._proc.poll() is None:
             self._proc.kill()
-            self._proc.wait()
+        self._proc.wait()
+        self._reader.join(timeout=1)
+
 
 
 class V4L2Source(FFmpegSource):
