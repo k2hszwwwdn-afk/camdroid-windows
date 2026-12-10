@@ -85,6 +85,7 @@ class StreamThread(QThread):
                 [
                     "ffmpeg", "-hide_banner", "-loglevel", "error",
                     "-f", "h264", "-i", "pipe:0",
+                    "-vf", f"scale={WIDTH}:{HEIGHT}",
                     "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1",
                 ],
                 stdin=subprocess.PIPE,
@@ -92,10 +93,14 @@ class StreamThread(QThread):
             )
             threading.Thread(target=_feed, args=(self._sock, self._proc), daemon=True).start()
 
+            announced = False
             while not self._stopping:
                 data = self._proc.stdout.read(frame_bytes)
                 if len(data) != frame_bytes:
                     break
+                if not announced:
+                    announced = True
+                    self.status.emit("Streaming")
                 with self._lock:
                     self._latest = data
                     self._serial += 1
