@@ -144,6 +144,9 @@ def list_video_devices() -> list[str]:
     return sorted(glob.glob("/dev/video*"))
 
 
+PHONE_WIFI_HOST = "192.168.1.210"  # the phone's Wi-Fi IP, shown in the PhoneCam app
+
+
 class PhoneSource(FFmpegSource):
     """The PhoneCam Android app's H.264 stream over USB (adb forward) or Wi-Fi.
 

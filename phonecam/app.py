@@ -26,6 +26,7 @@ from .filters import apply_filters
 from .sources import (
     FrameSource,
     PatternSource,
+    PHONE_WIFI_HOST,
     PhoneSource,
     V4L2Source,
     VideoFileSource,
@@ -37,6 +38,7 @@ FPS = 30
 TEST_PATTERN = "Test pattern"
 FILE_OPTION = "Video file…"
 PHONE_OPTION = "Phone (4K over USB)"
+PHONE_WIFI_OPTION = "Phone (Wi-Fi)"
 
 
 class MainWindow(QMainWindow):
@@ -53,6 +55,7 @@ class MainWindow(QMainWindow):
         self.source_box.addItem(TEST_PATTERN)
         self.source_box.addItem(FILE_OPTION)
         self.source_box.addItem(PHONE_OPTION)
+        self.source_box.addItem(PHONE_WIFI_OPTION)
         self.source_box.addItems(list_video_devices())
         self.source_box.currentTextChanged.connect(self.set_source)
 
@@ -119,8 +122,9 @@ class MainWindow(QMainWindow):
             if name == TEST_PATTERN:
                 self.source = PatternSource()
             elif name == PHONE_OPTION:
-                forward_phone_usb()
                 self.source = PhoneSource()
+            elif name == PHONE_WIFI_OPTION:
+                self.source = PhoneSource(host=PHONE_WIFI_HOST)
             elif name == FILE_OPTION:
                 path, _ = QFileDialog.getOpenFileName(self, "Open video file")
                 if not path:
