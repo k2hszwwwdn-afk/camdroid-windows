@@ -54,31 +54,43 @@ class FFmpegSource(FrameSource):
     """Reads frames through an ffmpeg subprocess that pipes raw BGR frames to us.
 
     Used for V4L2 devices because OpenCV's V4L2 backend cannot open them on this system.
+    If stall_seconds is set, the input is restarted when no new frame arrives in that time.
     """
 
-    def __init__(self, input_args: list[str], name: str, width: int, height: int) -> None:
+    def __init__(self, input_args: list[str], name: str, width: int, height: int,
+                 stall_seconds: float | None = None) -> None:
         self.name = name
         self.width = width
         self.height = height
+        self._stall_seconds = stall_seconds
         self._frame_bytes = width * height * 3
-        cmd = [
+        self._cmd = [
             "ffmpeg", "-hide_banner", "-loglevel", "error",
             *input_args,
             "-vf", f"scale={width}:{height}",
             "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1",
         ]
+        self._latest: np.ndarray | None = None
+        self._last_frame_time = time.monotonic()
+        self._lock = threading.Lock()
+        self._spawn()
+
+    def _before_spawn(self) -> None:
+        """Hook for sources that need setup before ffmpeg connects."""
+
+    def _spawn(self) -> None:
+        self._before_spawn()
         try:
-            self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+            self._proc = subprocess.Popen(self._cmd, stdout=subprocess.PIPE)
         except FileNotFoundError as exc:
             raise RuntimeError("ffmpeg is not installed") from exc
-        self._latest: np.ndarray | None = None
-        self._lock = threading.Lock()
-        self._reader = threading.Thread(target=self._read_loop, daemon=True)
+        self._last_frame_time = time.monotonic()
+        self._reader = threading.Thread(target=self._read_loop, args=(self._proc,), daemon=True)
         self._reader.start()
 
-    def _read_loop(self) -> None:
+    def _read_loop(self, proc: subprocess.Popen) -> None:
         """Keep only the newest frame so a slow consumer never stalls the stream."""
-        stdout = self._proc.stdout
+        stdout = proc.stdout
         while stdout is not None:
             data = stdout.read(self._frame_bytes)
             if len(data) != self._frame_bytes:
@@ -86,17 +98,26 @@ class FFmpegSource(FrameSource):
             frame = np.frombuffer(data, dtype=np.uint8).reshape(self.height, self.width, 3)
             with self._lock:
                 self._latest = frame
+                self._last_frame_time = time.monotonic()
 
-    def read(self) -> np.ndarray | None:
-        with self._lock:
-            return self._latest
-
-    def close(self) -> None:
+    def _stop_process(self) -> None:
         if self._proc.poll() is None:
             self._proc.kill()
         self._proc.wait()
         self._reader.join(timeout=1)
 
+    def read(self) -> np.ndarray | None:
+        if self._stall_seconds is not None:
+            with self._lock:
+                stalled = time.monotonic() - self._last_frame_time > self._stall_seconds
+            if stalled:
+                self._stop_process()
+                self._spawn()
+        with self._lock:
+            return self._latest
+
+    def close(self) -> None:
+        self._stop_process()
 
 
 class V4L2Source(FFmpegSource):
@@ -124,15 +145,24 @@ def list_video_devices() -> list[str]:
 
 
 class PhoneSource(FFmpegSource):
-    """The PhoneCam Android app's H.264 stream over USB (adb forward) or Wi-Fi."""
+    """The PhoneCam Android app's H.264 stream over USB (adb forward) or Wi-Fi.
+
+    Reconnects (and re-forwards the USB port) when the stream stalls.
+    """
 
     PORT = 4748
 
     def __init__(self, host: str = "127.0.0.1", width: int = 1280, height: int = 720) -> None:
+        self._usb = host == "127.0.0.1"
         super().__init__(
             ["-fflags", "nobuffer", "-i", f"tcp://{host}:{self.PORT}"],
             name=f"Phone {host}:{self.PORT}", width=width, height=height,
+            stall_seconds=3.0,
         )
+
+    def _before_spawn(self) -> None:
+        if self._usb:
+            forward_phone_usb(self.PORT)
 
 
 def forward_phone_usb(port: int = PhoneSource.PORT) -> None:
