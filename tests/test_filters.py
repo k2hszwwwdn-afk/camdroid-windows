@@ -42,3 +42,27 @@ def test_output_shape_and_dtype_preserved():
 def test_test_pattern_source_returns_frame():
     frame = PatternSource(width=320, height=180).read()
     assert frame.shape == (180, 320, 3)
+
+
+def test_video_file_source_reads_frames(tmp_path):
+    import shutil
+    import subprocess
+
+    import pytest
+
+    from phonecam.sources import VideoFileSource
+
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg not installed")
+    video = tmp_path / "clip.mp4"
+    subprocess.run(
+        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+         "-i", "testsrc=size=320x240:rate=10", "-t", "1", str(video)],
+        check=True,
+    )
+    source = VideoFileSource(str(video), width=160, height=120)
+    try:
+        frame = source.read()
+    finally:
+        source.close()
+    assert frame.shape == (120, 160, 3)

@@ -5,6 +5,7 @@ subclass of FrameSource, and nothing else needs to change.
 """
 
 import glob
+import subprocess
 import time
 from abc import ABC, abstractmethod
 
@@ -48,24 +49,60 @@ class PatternSource(FrameSource):
         return frame
 
 
-class V4L2Source(FrameSource):
-    """A camera device such as /dev/video0."""
+class FFmpegSource(FrameSource):
+    """Reads frames through an ffmpeg subprocess that pipes raw BGR frames to us.
 
-    def __init__(self, device: str, width: int = 1920, height: int = 1080) -> None:
-        self.device = device
-        self.name = device
-        self._cap = cv2.VideoCapture(device, cv2.CAP_V4L2)
-        if not self._cap.isOpened():
-            raise RuntimeError(f"Could not open {device}")
-        self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-        self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+    Used for V4L2 devices because OpenCV's V4L2 backend cannot open them on this system.
+    """
+
+    def __init__(self, input_args: list[str], name: str, width: int, height: int) -> None:
+        self.name = name
+        self.width = width
+        self.height = height
+        self._frame_bytes = width * height * 3
+        cmd = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error",
+            *input_args,
+            "-vf", f"scale={width}:{height}",
+            "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1",
+        ]
+        try:
+            self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+        except FileNotFoundError as exc:
+            raise RuntimeError("ffmpeg is not installed") from exc
 
     def read(self) -> np.ndarray | None:
-        ok, frame = self._cap.read()
-        return frame if ok else None
+        if self._proc.stdout is None:
+            return None
+        data = self._proc.stdout.read(self._frame_bytes)
+        if len(data) != self._frame_bytes:
+            return None
+        return np.frombuffer(data, dtype=np.uint8).reshape(self.height, self.width, 3)
 
     def close(self) -> None:
-        self._cap.release()
+        if self._proc.poll() is None:
+            self._proc.kill()
+            self._proc.wait()
+
+
+class V4L2Source(FFmpegSource):
+    """A camera device such as /dev/video0."""
+
+    def __init__(self, device: str, width: int = 640, height: int = 480) -> None:
+        super().__init__(
+            ["-f", "v4l2", "-video_size", f"{width}x{height}", "-i", device],
+            name=device, width=width, height=height,
+        )
+
+
+class VideoFileSource(FFmpegSource):
+    """A video file played on a loop, for testing without a camera."""
+
+    def __init__(self, path: str, width: int = 640, height: int = 480) -> None:
+        super().__init__(
+            ["-re", "-stream_loop", "-1", "-i", path],
+            name=path, width=width, height=height,
+        )
 
 
 def list_video_devices() -> list[str]:

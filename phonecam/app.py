@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QFileDialog,
     QHBoxLayout,
     QLabel,
     QMainWindow,
@@ -19,10 +20,17 @@ from PySide6.QtWidgets import (
 )
 
 from .filters import apply_filters
-from .sources import FrameSource, PatternSource, V4L2Source, list_video_devices
+from .sources import (
+    FrameSource,
+    PatternSource,
+    V4L2Source,
+    VideoFileSource,
+    list_video_devices,
+)
 
 FPS = 30
 TEST_PATTERN = "Test pattern"
+FILE_OPTION = "Video file…"
 
 
 class MainWindow(QMainWindow):
@@ -37,6 +45,7 @@ class MainWindow(QMainWindow):
 
         self.source_box = QComboBox()
         self.source_box.addItem(TEST_PATTERN)
+        self.source_box.addItem(FILE_OPTION)
         self.source_box.addItems(list_video_devices())
         self.source_box.currentTextChanged.connect(self.set_source)
 
@@ -82,9 +91,18 @@ class MainWindow(QMainWindow):
             self.source.close()
             self.source = None
         try:
-            self.source = PatternSource() if name == TEST_PATTERN else V4L2Source(name)
+            if name == TEST_PATTERN:
+                self.source = PatternSource()
+            elif name == FILE_OPTION:
+                path, _ = QFileDialog.getOpenFileName(self, "Open video file")
+                if not path:
+                    self.source_box.setCurrentText(TEST_PATTERN)
+                    return
+                self.source = VideoFileSource(path)
+            else:
+                self.source = V4L2Source(name)
         except RuntimeError as exc:
-            QMessageBox.warning(self, "Camera error", str(exc))
+            QMessageBox.warning(self, "Source error", str(exc))
             self.source_box.setCurrentText(TEST_PATTERN)
 
     def next_frame(self) -> None:
