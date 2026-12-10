@@ -5,6 +5,7 @@ subclass of FrameSource, and nothing else needs to change.
 """
 
 import glob
+import socket
 import subprocess
 import threading
 import time
@@ -147,25 +148,106 @@ def list_video_devices() -> list[str]:
 PHONE_WIFI_HOST = "192.168.1.210"  # the phone's Wi-Fi IP, shown in the PhoneCam app
 
 
-class PhoneSource(FFmpegSource):
-    """The PhoneCam Android app's H.264 stream over USB (adb forward) or Wi-Fi.
+class PhoneSource(FrameSource):
+    """The PhoneCam Android app's H.264 stream, read over one TCP connection.
 
-    Reconnects (and re-forwards the USB port) when the stream stalls.
+    Bytes go straight into ffmpeg's stdin and decoded frames come out of its stdout.
+    The connection is only re-opened when the phone closes it.
     """
 
     PORT = 4748
 
     def __init__(self, host: str = "127.0.0.1", width: int = 1280, height: int = 720) -> None:
-        self._usb = host == "127.0.0.1"
-        super().__init__(
-            ["-fflags", "nobuffer", "-i", f"tcp://{host}:{self.PORT}"],
-            name=f"Phone {host}:{self.PORT}", width=width, height=height,
-            stall_seconds=3.0,
-        )
+        self.name = f"Phone {host}:{self.PORT}"
+        self.width = width
+        self.height = height
+        self._host = host
+        self._frame_bytes = width * height * 3
+        self._latest: np.ndarray | None = None
+        self._lock = threading.Lock()
+        self._closed = threading.Event()
+        self._sock: socket.socket | None = None
+        self._proc: subprocess.Popen | None = None
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
 
-    def _before_spawn(self) -> None:
-        if self._usb:
-            forward_phone_usb(self.PORT)
+    def _run(self) -> None:
+        while not self._closed.is_set():
+            try:
+                if self._host == "127.0.0.1":
+                    forward_phone_usb(self.PORT)
+                self._sock = socket.create_connection((self._host, self.PORT), timeout=5)
+                self._sock.settimeout(None)
+            except (OSError, subprocess.CalledProcessError):
+                self._closed.wait(1.0)
+                continue
+            self._stream_once()
+            self._closed.wait(1.0)
+
+    def _stream_once(self) -> None:
+        cmd = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error",
+            "-fflags", "nobuffer", "-flags", "low_delay",
+            "-f", "h264", "-i", "pipe:0",
+            "-vf", f"scale={self.width}:{self.height}",
+            "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1",
+        ]
+        self._proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        feeder = threading.Thread(target=self._feed, args=(self._sock, self._proc), daemon=True)
+        feeder.start()
+        stdout = self._proc.stdout
+        while stdout is not None and not self._closed.is_set():
+            data = stdout.read(self._frame_bytes)
+            if len(data) != self._frame_bytes:
+                break
+            frame = np.frombuffer(data, dtype=np.uint8).reshape(self.height, self.width, 3)
+            with self._lock:
+                self._latest = frame
+        self._teardown()
+        feeder.join(timeout=1)
+
+    def _feed(self, sock: socket.socket, proc: subprocess.Popen) -> None:
+        try:
+            while not self._closed.is_set():
+                data = sock.recv(65536)
+                if not data:
+                    break
+                proc.stdin.write(data)
+                proc.stdin.flush()
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except (OSError, ValueError):
+                pass
+
+    def _teardown(self) -> None:
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+        if self._proc is not None:
+            if self._proc.poll() is None:
+                self._proc.kill()
+            self._proc.wait()
+            self._proc = None
+
+    def read(self) -> np.ndarray | None:
+        with self._lock:
+            return self._latest
+
+    def close(self) -> None:
+        self._closed.set()
+        if self._sock is not None:
+            try:
+                self._sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        self._thread.join(timeout=3)
+        self._teardown()
 
 
 def forward_phone_usb(port: int = PhoneSource.PORT) -> None:
