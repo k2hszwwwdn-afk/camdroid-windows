@@ -107,3 +107,23 @@ class VideoFileSource(FFmpegSource):
 
 def list_video_devices() -> list[str]:
     return sorted(glob.glob("/dev/video*"))
+
+
+class PhoneSource(FFmpegSource):
+    """The PhoneCam Android app's H.264 stream over USB (adb forward) or Wi-Fi."""
+
+    PORT = 4748
+
+    def __init__(self, host: str = "127.0.0.1", width: int = 1280, height: int = 720) -> None:
+        super().__init__(
+            ["-fflags", "nobuffer", "-i", f"tcp://{host}:{self.PORT}"],
+            name=f"Phone {host}:{self.PORT}", width=width, height=height,
+        )
+
+
+def forward_phone_usb(port: int = PhoneSource.PORT) -> None:
+    """Forward the phone's stream port over USB so the PC can reach it on localhost."""
+    subprocess.run(
+        ["adb", "forward", f"tcp:{port}", f"tcp:{port}"],
+        check=True, capture_output=True,
+    )

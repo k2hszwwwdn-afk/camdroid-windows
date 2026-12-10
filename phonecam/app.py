@@ -1,5 +1,6 @@
 """PySide6 window: live preview plus controls for the image adjustments."""
 
+import subprocess
 import sys
 
 import cv2
@@ -25,14 +26,17 @@ from .filters import apply_filters
 from .sources import (
     FrameSource,
     PatternSource,
+    PhoneSource,
     V4L2Source,
     VideoFileSource,
+    forward_phone_usb,
     list_video_devices,
 )
 
 FPS = 30
 TEST_PATTERN = "Test pattern"
 FILE_OPTION = "Video file…"
+PHONE_OPTION = "Phone (4K over USB)"
 
 
 class MainWindow(QMainWindow):
@@ -48,6 +52,7 @@ class MainWindow(QMainWindow):
         self.source_box = QComboBox()
         self.source_box.addItem(TEST_PATTERN)
         self.source_box.addItem(FILE_OPTION)
+        self.source_box.addItem(PHONE_OPTION)
         self.source_box.addItems(list_video_devices())
         self.source_box.currentTextChanged.connect(self.set_source)
 
@@ -113,6 +118,9 @@ class MainWindow(QMainWindow):
         try:
             if name == TEST_PATTERN:
                 self.source = PatternSource()
+            elif name == PHONE_OPTION:
+                forward_phone_usb()
+                self.source = PhoneSource()
             elif name == FILE_OPTION:
                 path, _ = QFileDialog.getOpenFileName(self, "Open video file")
                 if not path:
@@ -121,7 +129,7 @@ class MainWindow(QMainWindow):
                 self.source = VideoFileSource(path)
             else:
                 self.source = V4L2Source(name)
-        except RuntimeError as exc:
+        except (RuntimeError, OSError, subprocess.CalledProcessError) as exc:
             QMessageBox.warning(self, "Source error", str(exc))
             self.source_box.setCurrentText(TEST_PATTERN)
 
