@@ -14,11 +14,13 @@ from PySide6.QtWidgets import (
     QLabel,
     QMainWindow,
     QMessageBox,
+    QProgressBar,
     QSlider,
     QVBoxLayout,
     QWidget,
 )
 
+from .audio import MicSource, list_mics
 from .filters import apply_filters
 from .sources import (
     FrameSource,
@@ -54,6 +56,20 @@ class MainWindow(QMainWindow):
         self.saturation = self._slider("Saturation", 0, 200, 100)
         self.grayscale = QCheckBox("Black and white")
 
+        self.mic: MicSource | None = None
+        self.mic_box = QComboBox()
+        self.mic_box.addItem("No microphone", None)
+        for pulse_name, label in list_mics():
+            self.mic_box.addItem(label, pulse_name)
+        self.mic_box.addItem("Phone mic (not connected)", None)
+        phone_index = self.mic_box.count() - 1
+        self.mic_box.model().item(phone_index).setEnabled(False)
+        self.mic_box.currentIndexChanged.connect(self.set_mic)
+        self.mute = QCheckBox("Mute")
+        self.level = QProgressBar()
+        self.level.setRange(0, 100)
+        self.level.setTextVisible(False)
+
         controls = QVBoxLayout()
         controls.addWidget(QLabel("Source"))
         controls.addWidget(self.source_box)
@@ -61,6 +77,10 @@ class MainWindow(QMainWindow):
             controls.addWidget(slider["label"])
             controls.addWidget(slider["slider"])
         controls.addWidget(self.grayscale)
+        controls.addWidget(QLabel("Microphone"))
+        controls.addWidget(self.mic_box)
+        controls.addWidget(self.mute)
+        controls.addWidget(self.level)
         controls.addStretch()
 
         root = QHBoxLayout()
@@ -105,7 +125,26 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Source error", str(exc))
             self.source_box.setCurrentText(TEST_PATTERN)
 
+    def set_mic(self, _index: int) -> None:
+        if self.mic is not None:
+            self.mic.close()
+            self.mic = None
+        pulse_name = self.mic_box.currentData()
+        if pulse_name:
+            try:
+                self.mic = MicSource(pulse_name)
+            except OSError as exc:
+                QMessageBox.warning(self, "Microphone error", str(exc))
+                self.mic_box.setCurrentIndex(0)
+
+    def update_level(self) -> None:
+        if self.mic is None or self.mute.isChecked():
+            self.level.setValue(0)
+        else:
+            self.level.setValue(int(self.mic.level * 100))
+
     def next_frame(self) -> None:
+        self.update_level()
         if self.source is None:
             return
         frame = self.source.read()
@@ -132,6 +171,8 @@ class MainWindow(QMainWindow):
         self.preview.setPixmap(pixmap)
 
     def closeEvent(self, event) -> None:
+        if self.mic is not None:
+            self.mic.close()
         if self.source is not None:
             self.source.close()
         super().closeEvent(event)
