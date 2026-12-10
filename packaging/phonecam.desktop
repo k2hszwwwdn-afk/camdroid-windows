@@ -2,7 +2,7 @@
 Type=Application
 Name=PhoneCam
 Comment=Use your phone as a webcam
-Exec=/home/bazzite/phonecam/.venv/bin/python -m phonecam
+Exec=/home/bazzite/phonecam/.venv/bin/python /home/bazzite/phonecam/phonecam.py
 TryExec=/home/bazzite/phonecam/.venv/bin/python
 Path=/home/bazzite/phonecam
 Icon=phonecam
