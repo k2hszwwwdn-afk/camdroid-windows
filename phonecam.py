@@ -5,13 +5,12 @@ import subprocess
 import sys
 import threading
 
-import numpy as np
-from PySide6.QtCore import QThread, Qt, Signal
+from PySide6.QtCore import QThread, QTimer, Qt, Signal
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import QApplication, QComboBox, QLabel, QMainWindow, QVBoxLayout, QWidget
 
 PORT = 4748
-WIDTH, HEIGHT = 1280, 720
+WIDTH, HEIGHT = 3840, 2160
 SOURCES = {
     "Phone (Wi-Fi)": ("192.168.1.210", False),
     "Phone (USB)": ("127.0.0.1", True),
@@ -37,7 +36,6 @@ def _feed(sock: socket.socket, proc: subprocess.Popen) -> None:
 
 
 class StreamThread(QThread):
-    frame = Signal(object)
     status = Signal(str)
 
     def __init__(self, host: str, usb: bool) -> None:
@@ -47,6 +45,14 @@ class StreamThread(QThread):
         self._stopping = False
         self._sock: socket.socket | None = None
         self._proc: subprocess.Popen | None = None
+        self._lock = threading.Lock()
+        self._latest: bytes | None = None
+        self._serial = 0
+
+    def latest_frame(self) -> tuple[int, bytes | None]:
+        """Return (serial, newest raw BGR frame). Older frames are dropped on purpose."""
+        with self._lock:
+            return self._serial, self._latest
 
     def stop(self) -> None:
         self._stopping = True
@@ -79,7 +85,6 @@ class StreamThread(QThread):
                 [
                     "ffmpeg", "-hide_banner", "-loglevel", "error",
                     "-f", "h264", "-i", "pipe:0",
-                    "-vf", f"scale={WIDTH}:{HEIGHT}",
                     "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1",
                 ],
                 stdin=subprocess.PIPE,
@@ -91,7 +96,9 @@ class StreamThread(QThread):
                 data = self._proc.stdout.read(frame_bytes)
                 if len(data) != frame_bytes:
                     break
-                self.frame.emit(np.frombuffer(data, np.uint8).reshape(HEIGHT, WIDTH, 3).copy())
+                with self._lock:
+                    self._latest = data
+                    self._serial += 1
 
             self.stop_connection()
             if not self._stopping:
@@ -133,6 +140,10 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(container)
 
         self.thread: StreamThread | None = None
+        self._shown_serial = -1
+        self.paint_timer = QTimer(self)
+        self.paint_timer.timeout.connect(self.show_latest)
+        self.paint_timer.start(33)
         self.select_source(self.source_box.currentText())
 
     def select_source(self, name: str) -> None:
@@ -141,18 +152,24 @@ class MainWindow(QMainWindow):
             self.thread.wait()
         host, usb = SOURCES[name]
         self.thread = StreamThread(host, usb)
-        self.thread.frame.connect(self.show_frame)
+        self._shown_serial = -1
         self.thread.status.connect(self.status.setText)
         self.thread.start()
 
-    def show_frame(self, frame: np.ndarray) -> None:
-        rgb = np.ascontiguousarray(frame[..., ::-1])
-        image = QImage(rgb.data, WIDTH, HEIGHT, WIDTH * 3, QImage.Format.Format_RGB888).copy()
-        pixmap = QPixmap.fromImage(image).scaled(
+    def show_latest(self) -> None:
+        """Paint the newest frame at display rate; never queue frames behind a slow window."""
+        if self.thread is None:
+            return
+        serial, data = self.thread.latest_frame()
+        if data is None or serial == self._shown_serial:
+            return
+        self._shown_serial = serial
+        image = QImage(data, WIDTH, HEIGHT, WIDTH * 3, QImage.Format.Format_BGR888)
+        pixmap = QPixmap.fromImage(image.scaled(
             self.video.size(),
             Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
-        )
+            Qt.TransformationMode.FastTransformation,
+        ))
         self.video.setPixmap(pixmap)
 
     def closeEvent(self, event) -> None:
