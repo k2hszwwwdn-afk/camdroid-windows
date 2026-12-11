@@ -17,8 +17,8 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from PySide6.QtCore import QEvent, QThread, QTimer, Qt, Signal
-from PySide6.QtGui import QIcon, QImage, QKeySequence, QPixmap, QShortcut
+from PySide6.QtCore import QEvent, QRectF, QThread, QTimer, Qt, Signal
+from PySide6.QtGui import QColor, QIcon, QImage, QKeySequence, QPainter, QPen, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QInputDialog, QLabel,
     QMainWindow, QProgressBar, QPushButton, QScrollArea, QSlider, QSplitter, QTabWidget, QVBoxLayout, QWidget,
@@ -660,6 +660,7 @@ class MainWindow(QMainWindow):
         )
         self.live_badge.hide()
         self._live = False
+        self._base_icon = QPixmap(str(ICON_FILE))
         self._live_since = 0.0
         self._elapsed_base = 0.0
         self.clock = QTimer(self)
@@ -873,6 +874,7 @@ class MainWindow(QMainWindow):
             self.clock.start(1000)
             self.live_badge.show()
             self.video.setStyleSheet("border: 2px solid #ff3b30;")
+            self._refresh_icon()
         elif not live and self._live:
             self._live = False
             self._elapsed_base += time.monotonic() - self._live_since
@@ -880,7 +882,24 @@ class MainWindow(QMainWindow):
             self.clock.stop()
             self.live_badge.hide()
             self.video.setStyleSheet("")
+            self._refresh_icon()
             self.set_paused(False)
+
+    def _refresh_icon(self) -> None:
+        """Show a red dot on the taskbar icon while live, the same way the LIVE badge shows on the feed."""
+        if self._base_icon.isNull():
+            return
+        pixmap = self._base_icon.copy()
+        if self._live:
+            size = pixmap.width()
+            dot = size * 0.24
+            painter = QPainter(pixmap)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(QPen(QColor("white"), size * 0.03))
+            painter.setBrush(QColor("#ff3b30"))
+            painter.drawEllipse(QRectF(size - dot - size * 0.04, size * 0.04, dot, dot))
+            painter.end()
+        self.setWindowIcon(QIcon(pixmap))
 
     def reset_timer(self) -> None:
         """Called only when the user starts a feed (source change or Play)."""
