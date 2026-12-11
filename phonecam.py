@@ -181,6 +181,47 @@ def open_phone(host: str, port: int, pinned: str | None, timeout: float) -> ssl.
     return sock
 
 
+class FindPhoneThread(QThread):
+    """Look for a CamDroid phone advertising itself on the local network (mDNS)."""
+
+    found = Signal(str)
+    failed = Signal(str)
+
+    def run(self) -> None:
+        try:
+            from zeroconf import IPVersion, ServiceBrowser, Zeroconf
+        except ImportError:
+            self.failed.emit("Install zeroconf (pip install -r requirements.txt) to find the phone")
+            return
+        zc = Zeroconf()
+        found: list[str] = []
+
+        class Listener:
+            def add_service(self, zc_, type_, name):
+                info = zc_.get_service_info(type_, name, timeout=2000)
+                if info is not None:
+                    addresses = info.parsed_addresses(IPVersion.V4Only)  # IPv4 only, like the rest of the app
+                    if addresses:
+                        found.append(addresses[0])
+
+            def update_service(self, zc_, type_, name):
+                pass
+
+            def remove_service(self, zc_, type_, name):
+                pass
+
+        browser = ServiceBrowser(zc, "_camdroid._tcp.local.", Listener())
+        deadline = time.monotonic() + 10
+        while not found and time.monotonic() < deadline:
+            self.msleep(100)
+        browser.cancel()
+        zc.close()
+        if found:
+            self.found.emit(found[0])
+        else:
+            self.failed.emit("No CamDroid phone found on this network. Make sure the app is open on the phone.")
+
+
 class PhoneControlThread(QThread):
     """Send one command line to the phone's control port. Only failures are reported."""
 
@@ -1243,14 +1284,33 @@ class MainWindow(QMainWindow):
         box = QGroupBox("Source")
         layout = QVBoxLayout(box)
         layout.addWidget(self.source_box)
-        layout.addWidget(QLabel("Phone Wi-Fi IP (shown on the phone screen)"))
+        layout.addWidget(QLabel("Phone Wi-Fi IP (found automatically when the app is open on the phone)"))
         self.ip_edit = QLineEdit(SOURCES["Phone (Wi-Fi)"][0])
         self.ip_edit.setPlaceholderText("e.g. 192.168.1.50")
         self.ip_edit.editingFinished.connect(self.set_phone_ip)
         layout.addWidget(self.ip_edit)
+        find_button = QPushButton("Find phone")
+        find_button.clicked.connect(self.find_phone)
+        layout.addWidget(find_button)
         layout.addWidget(self.status)
         layout.addStretch(1)
         return box
+
+    def find_phone(self) -> None:
+        self.status.setText("Looking for the phone on this network...")
+        finder = FindPhoneThread()
+        finder.found.connect(self.on_phone_found)
+        finder.failed.connect(self.status.setText)
+        self._control_threads.add(finder)
+        finder.finished.connect(lambda t=finder: self._control_threads.discard(t))
+        finder.start()
+
+    def on_phone_found(self, ip: str) -> None:
+        self.ip_edit.setText(ip)
+        self.set_phone_ip()
+        self.status.setText(f"Found the phone at {ip}")
+        if self.thread is None and self.source_box.currentText() == "Phone (Wi-Fi)":
+            self.select_source("Phone (Wi-Fi)")
 
     def set_phone_ip(self) -> None:
         SOURCES["Phone (Wi-Fi)"] = (self.ip_edit.text().strip(), False)
@@ -1277,7 +1337,7 @@ class MainWindow(QMainWindow):
             if name == "Phone (Wi-Fi)" and not host:
                 self.thread = None
                 self.set_live(False)
-                self.status.setText("Enter the phone's Wi-Fi IP on the Source tab")
+                self.find_phone()
                 return
             self.thread = StreamThread(host, usb, self.paired_fp)
         self._shown_serial = -1
