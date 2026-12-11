@@ -1319,6 +1319,8 @@ class MainWindow(QMainWindow):
 
 def main() -> int:
     app = QApplication(sys.argv)
+    # No installed desktop file has this name, so the taskbar uses the window icon and shows the live dot.
+    app.setDesktopFileName("camdroid-window")
     app.setApplicationName("CamDroid")
     app.setWindowIcon(QIcon(str(ICON_FILE)))
     window = MainWindow()
