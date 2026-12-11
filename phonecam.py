@@ -429,6 +429,7 @@ class MainWindow(QMainWindow):
         self.live_badge.hide()
         self._live = False
         self._live_since = 0.0
+        self._elapsed_base = 0.0
         self.clock = QTimer(self)
         self.clock.timeout.connect(self._tick)
         self._paused = False
@@ -437,20 +438,27 @@ class MainWindow(QMainWindow):
 
         self.pause_button = QPushButton("Pause")
         self.pause_button.clicked.connect(lambda: self.set_paused(not self._paused))
+        self.stop_button = QPushButton("Stop")
+        self.stop_button.clicked.connect(self.toggle_stream)
         metrics = self.pause_button.fontMetrics()
         button_width = max(metrics.horizontalAdvance(t) for t in
-                           ("Pause", "Resume", "Full screen", "Exit full screen")) + 32
+                           ("Pause", "Resume", "Stop", "Play", "Full screen", "Exit full screen")) + 32
         button_height = self.fullscreen_button.sizeHint().height()
-        for button in (self.pause_button, self.fullscreen_button):
+        for button in (self.pause_button, self.stop_button, self.fullscreen_button):
             button.setFixedSize(button_width, button_height)
+        self._set_play_mode(False)
         pause_row = QHBoxLayout()
         pause_row.addStretch(1)
         pause_row.addWidget(self.pause_button)
+        stop_row = QHBoxLayout()
+        stop_row.addStretch(1)
+        stop_row.addWidget(self.stop_button)
 
         layout = QVBoxLayout()
         layout.addWidget(self.video, stretch=1)
         layout.addWidget(self.timer_label)
         layout.addLayout(pause_row)
+        layout.addLayout(stop_row)
         layout.addLayout(fullscreen_row)
         layout.addWidget(self.panels_widget)
         container = QWidget()
@@ -515,14 +523,56 @@ class MainWindow(QMainWindow):
         """Send the chosen phone resolution and bitrate; the phone restarts and the PC reconnects."""
         if self.thread is None:
             return
+        self._send_phone_command(f"SET {self._phone_size_and_bitrate()}")
+
+    def _phone_size_and_bitrate(self) -> str:
         _, width, height = PHONE_RESOLUTIONS[self.resolution_box.currentIndex()]
         _, bitrate = PHONE_BITRATES[self.bitrate_box.currentIndex()]
+        return f"{width} {height} {bitrate}"
+
+    def _send_phone_command(self, args: str) -> None:
         host, usb = SOURCES[self.source_box.currentText()]
-        control = PhoneControlThread(host, usb, f"SET {width} {height} {bitrate}")
+        control = PhoneControlThread(host, usb, args)
         control.error.connect(self.status.setText)
         self._control_threads.add(control)
         control.finished.connect(lambda t=control: self._control_threads.discard(t))
         control.start()
+
+    def toggle_stream(self) -> None:
+        if self.thread is None:
+            self.start_stream()
+        else:
+            self.stop_stream()
+
+    def stop_stream(self) -> None:
+        """Stop the feed on the PC and tell the phone to stop capturing; the phone app stays open."""
+        old = self.thread
+        old.status.disconnect()
+        old.stop()
+        self._retired.add(old)
+        old.finished.connect(lambda t=old: self._retired.discard(t))
+        self.thread = None
+        self._shown_serial = -1
+        self._fps_since = None
+        self.fps_label.setText("FPS: --")
+        self.set_live(False)
+        self.status.setText("Stopped")
+        self._send_phone_command("STOP")
+        self._set_play_mode(True)
+
+    def start_stream(self) -> None:
+        """Ask the phone to start with the current settings, then connect to it."""
+        self._send_phone_command(f"START {self._phone_size_and_bitrate()}")
+        self._set_play_mode(False)
+        self.select_source(self.source_box.currentText())
+
+    def _set_play_mode(self, stopped: bool) -> None:
+        if stopped:
+            self.stop_button.setText("Play")
+            self.stop_button.setStyleSheet("background-color: #2e7d32; color: white;")
+        else:
+            self.stop_button.setText("Stop")
+            self.stop_button.setStyleSheet("background-color: #f1c40f; color: black;")
 
     def on_stream_status(self, text: str) -> None:
         if text == "Streaming":
@@ -540,23 +590,31 @@ class MainWindow(QMainWindow):
         self.status.setText(text)
 
     def set_live(self, live: bool) -> None:
-        """A new feed resets the timer; a dropped feed keeps the last time shown until the next one."""
+        """A dropped feed holds the time and a reconnect resumes it; only reset_timer() zeroes it."""
         if live and not self._live:
             self._live = True
             self._live_since = time.monotonic()
-            self.timer_label.setText("00:00:00")
             self.clock.start(1000)
             self.live_badge.show()
         elif not live and self._live:
             self._live = False
+            self._elapsed_base += time.monotonic() - self._live_since
             self._tick()
             self.clock.stop()
             self.live_badge.hide()
             self.set_paused(False)
 
+    def reset_timer(self) -> None:
+        """Called only when the user starts a feed (source change or Play)."""
+        self._elapsed_base = 0.0
+        self._live_since = time.monotonic()
+        self._tick()
+
     def _tick(self) -> None:
-        elapsed = int(time.monotonic() - self._live_since)
-        hours, rest = divmod(elapsed, 3600)
+        elapsed = self._elapsed_base
+        if self._live:
+            elapsed += time.monotonic() - self._live_since
+        hours, rest = divmod(int(elapsed), 3600)
         minutes, seconds = divmod(rest, 60)
         self.timer_label.setText(f"{hours:02d}:{minutes:02d}:{seconds:02d}")
 
@@ -825,6 +883,7 @@ class MainWindow(QMainWindow):
         self.fps_label.setText("FPS: --")
         self.thread.status.connect(self.on_stream_status)
         self.thread.start()
+        self.reset_timer()
         if self.mic is not None and self.mic.device == PHONE_MIC:
             self.select_mic(PHONE_MIC)
 
