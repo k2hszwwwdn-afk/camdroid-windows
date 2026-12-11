@@ -1,0 +1,64 @@
+id: io.github.k2hszwwwdn.CamDroid
+runtime: org.freedesktop.Platform
+runtime-version: '26.08'
+sdk: org.freedesktop.Sdk
+command: camdroid
+finish-args:
+  - --share=network
+  - --share=ipc
+  - --socket=x11
+  - --socket=wayland
+  - --socket=pulseaudio
+  # Cameras: the v4l2loopback virtual camera and the phone's USB connection.
+  - --device=all
+  # Snapshots are saved to ~/Pictures/PhoneCam.
+  - --filesystem=xdg-pictures
+  - --env=PYTHONPATH=/app/lib/python3.14/site-packages
+modules:
+  - name: adb
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 adb /app/bin/adb
+    sources:
+      - type: archive
+        url: https://dl.google.com/android/repository/platform-tools_r36.0.0-linux.zip
+        sha256: 0ead642c943ffe79701fccca8f5f1c69c4ce4f43df2eefee553f6ccb27cbfbe8
+        only-arches: [x86_64]
+
+  - name: python-deps
+    buildsystem: simple
+    build-options:
+      build-args:
+        - --share=network
+    build-commands:
+      - pip3 install --prefix=/app -r requirements.txt
+      - pip3 install --prefix=/app PyGObject
+    sources:
+      - type: file
+        path: ../requirements.txt
+
+  - name: camdroid
+    buildsystem: simple
+    build-commands:
+      - install -d /app/share/camdroid
+      - cp -r phonecam.py screen_share.py icons /app/share/camdroid/
+      - install -Dm755 camdroid.sh /app/bin/camdroid
+      - install -Dm644 io.github.k2hszwwwdn.CamDroid.desktop /app/share/applications/io.github.k2hszwwwdn.CamDroid.desktop
+      - install -Dm644 io.github.k2hszwwwdn.CamDroid.metainfo.xml /app/share/metainfo/io.github.k2hszwwwdn.CamDroid.metainfo.xml
+      - install -Dm644 io.github.k2hszwwwdn.CamDroid.png /app/share/icons/hicolor/512x512/apps/io.github.k2hszwwwdn.CamDroid.png
+    sources:
+      - type: dir
+        path: ..
+        skip:
+          - .venv
+          - __pycache__
+          - .git
+          - flatpak
+      - type: file
+        path: io.github.k2hszwwwdn.CamDroid.png
+      - type: file
+        path: camdroid.sh
+      - type: file
+        path: io.github.k2hszwwwdn.CamDroid.desktop
+      - type: file
+        path: io.github.k2hszwwwdn.CamDroid.metainfo.xml

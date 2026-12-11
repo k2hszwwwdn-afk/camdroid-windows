@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=CamDroid
+Comment=Use your phone as a webcam
+Exec=camdroid
+Icon=io.github.k2hszwwwdn.CamDroid
+Terminal=false
+Categories=AudioVideo;Video;
+Keywords=webcam;camera;phone;
