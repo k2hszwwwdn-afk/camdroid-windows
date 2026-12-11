@@ -4,6 +4,8 @@ import hashlib
 import hmac
 import json
 import os
+import shutil
+import signal
 import socket
 import ssl
 import subprocess
@@ -33,9 +35,11 @@ DEFAULT_LOOK = {
     "sharpness": 0, "tint": 0, "saturation": 0, "brightness": 0, "contrast": 0,
     "bw": False, "rotation": 0, "gain_db": 0, "mute": False,
 }
+DESKTOP_SOURCE = "Desktop"
 SOURCES = {
     "Phone (Wi-Fi)": ("192.168.1.210", False),
     "Phone (USB)": ("127.0.0.1", True),
+    DESKTOP_SOURCE: ("", False),
 }
 CONTROL_PORT = 4749
 AUDIO_PORT = 4750
@@ -503,6 +507,109 @@ class VirtualCamThread(QThread):
             self.error.emit(f"{failure}: {lines[-1] if lines else self.device}")
 
 
+SCREEN_HELPER = Path(__file__).resolve().parent / "screen_share.py"
+DESKTOP_FPS = 15
+
+
+def _python_with_gi() -> str | None:
+    for python in ("/usr/bin/python3", shutil.which("python3")):
+        if python and _runs(python, "-c", "import gi"):
+            return python
+    return None
+
+
+def _runs(*command: str) -> bool:
+    try:
+        return subprocess.run(command, capture_output=True, timeout=10).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _ffmpeg_has_device(name: str) -> bool:
+    try:
+        listing = subprocess.run(["ffmpeg", "-hide_banner", "-devices"], capture_output=True,
+                                 text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return any(line.split()[1:2] == [name] for line in listing.splitlines() if len(line.split()) > 1)
+
+
+def desktop_command() -> tuple[list[str] | None, str]:
+    """Return a command that writes raw BGR frames to stdout, or (None, reason) if this system can't capture."""
+    wayland = os.environ.get("XDG_SESSION_TYPE") == "wayland" or bool(os.environ.get("WAYLAND_DISPLAY"))
+    if wayland:
+        python = _python_with_gi()
+        if python and SCREEN_HELPER.exists() and shutil.which("gst-launch-1.0") \
+                and _runs("gst-inspect-1.0", "pipewiresrc"):
+            return [python, str(SCREEN_HELPER)], ""
+        return None, ("Desktop on Wayland needs python3-gobject, GStreamer's PipeWire plugin "
+                      "(gstreamer1-plugins-pipewire, gst-plugin-pipewire, or gstreamer1.0-pipewire), "
+                      "and xdg-desktop-portal with ScreenCast (for example xdg-desktop-portal-kde or -gnome).")
+    display = os.environ.get("DISPLAY")
+    if display and shutil.which("ffmpeg") and _ffmpeg_has_device("x11grab"):
+        return ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "x11grab", "-framerate", str(DESKTOP_FPS),
+                "-i", display, "-vf",
+                f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease,"
+                f"pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2",
+                "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"], ""
+    return None, "No desktop capture here: use an X11 session with ffmpeg, or Wayland with the portal setup."
+
+
+class DesktopThread(QThread):
+    """Capture the whole desktop as raw BGR frames, the same way StreamThread delivers phone frames."""
+
+    status = Signal(str)
+
+    def __init__(self, command: list[str]) -> None:
+        super().__init__()
+        self.command = command
+        self._stopping = False
+        self._proc: subprocess.Popen | None = None
+        self._lock = threading.Lock()
+        self._latest: bytes | None = None
+        self._serial = 0
+
+    def latest_frame(self) -> tuple[int, bytes | None]:
+        with self._lock:
+            return self._serial, self._latest
+
+    def stop(self) -> None:
+        self._stopping = True
+        self._kill()
+
+    def _kill(self) -> None:
+        # The helper and GStreamer share a process group, so one signal stops both.
+        if self._proc is not None and self._proc.poll() is None:
+            try:
+                os.killpg(self._proc.pid, signal.SIGTERM)
+            except OSError:
+                pass
+
+    def run(self) -> None:
+        frame_bytes = WIDTH * HEIGHT * 3
+        self.status.emit("Waiting for screen share approval")
+        try:
+            self._proc = subprocess.Popen(self.command, stdout=subprocess.PIPE, start_new_session=True)
+        except OSError as exc:
+            self.status.emit(f"Cannot start desktop capture: {exc}")
+            return
+        announced = False
+        while not self._stopping:
+            data = self._proc.stdout.read(frame_bytes)
+            if len(data) != frame_bytes:
+                break
+            if not announced:
+                announced = True
+                self.status.emit("Streaming")
+            with self._lock:
+                self._latest = data
+                self._serial += 1
+        self._kill()
+        self._proc.wait()
+        if not self._stopping:
+            self.status.emit("Desktop capture ended")
+
+
 class NoWheelComboBox(QComboBox):
     """Drop-downs change only on click; a scroll wheel passing over them scrolls the page instead."""
 
@@ -670,6 +777,8 @@ class MainWindow(QMainWindow):
         return f"{width} {height} {bitrate}"
 
     def _send_phone_command(self, args: str) -> None:
+        if self.source_box.currentText() == DESKTOP_SOURCE:
+            return
         host, usb = SOURCES[self.source_box.currentText()]
         control = PhoneControlThread(host, usb, args, self.paired_fp)
         control.error.connect(self.status.setText)
@@ -960,6 +1069,9 @@ class MainWindow(QMainWindow):
             self.pair_status.setText(f"Paired (phone fingerprint {self.paired_fp[:16]}...)")
 
     def pair_phone(self) -> None:
+        if self.source_box.currentText() == DESKTOP_SOURCE:
+            self.pair_status.setText("Pick a phone source first; Desktop has no phone to pair.")
+            return
         pin, ok = QInputDialog.getText(self, "Pair phone", "PIN shown on the phone:")
         pin = pin.strip()
         if not ok or not pin:
@@ -1071,8 +1183,17 @@ class MainWindow(QMainWindow):
             old.stop()
             self._retired.add(old)
             old.finished.connect(lambda t=old: self._retired.discard(t))
-        host, usb = SOURCES[name]
-        self.thread = StreamThread(host, usb, self.paired_fp)
+        if name == DESKTOP_SOURCE:
+            command, reason = desktop_command()
+            if command is None:
+                self.thread = None
+                self.set_live(False)
+                self.status.setText(reason)
+                return
+            self.thread = DesktopThread(command)
+        else:
+            host, usb = SOURCES[name]
+            self.thread = StreamThread(host, usb, self.paired_fp)
         self._shown_serial = -1
         self._fps_since = None
         self.set_live(False)
