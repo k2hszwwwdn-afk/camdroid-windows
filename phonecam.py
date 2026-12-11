@@ -503,6 +503,13 @@ class VirtualCamThread(QThread):
             self.error.emit(f"{failure}: {lines[-1] if lines else self.device}")
 
 
+class NoWheelComboBox(QComboBox):
+    """Drop-downs change only on click; a scroll wheel passing over them scrolls the page instead."""
+
+    def wheelEvent(self, event) -> None:
+        event.ignore()
+
+
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
@@ -513,7 +520,7 @@ class MainWindow(QMainWindow):
         self.video.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.video.setMinimumSize(640, 360)
 
-        self.source_box = QComboBox()
+        self.source_box = NoWheelComboBox()
         self.source_box.addItems(SOURCES.keys())
         self.source_box.currentTextChanged.connect(self.select_source)
         self.status = QLabel("")
@@ -632,16 +639,16 @@ class MainWindow(QMainWindow):
         box = QGroupBox("Video")
         layout = QVBoxLayout(box)
         layout.addWidget(QLabel("Rotation"))
-        self.rotation_box = QComboBox()
+        self.rotation_box = NoWheelComboBox()
         self.rotation_box.addItems(["0°", "90°", "180°", "270°"])
         layout.addWidget(self.rotation_box)
         layout.addWidget(QLabel("Phone resolution"))
-        self.resolution_box = QComboBox()
+        self.resolution_box = NoWheelComboBox()
         self.resolution_box.addItems([name for name, _, _ in PHONE_RESOLUTIONS])
         self.resolution_box.currentIndexChanged.connect(self.apply_stream_config)
         layout.addWidget(self.resolution_box)
         layout.addWidget(QLabel("Phone bitrate"))
-        self.bitrate_box = QComboBox()
+        self.bitrate_box = NoWheelComboBox()
         self.bitrate_box.addItems([name for name, _ in PHONE_BITRATES])
         self.bitrate_box.setCurrentIndex(len(PHONE_BITRATES) - 1)
         self.bitrate_box.currentIndexChanged.connect(self.apply_stream_config)
@@ -728,12 +735,14 @@ class MainWindow(QMainWindow):
             self._live_since = time.monotonic()
             self.clock.start(1000)
             self.live_badge.show()
+            self.video.setStyleSheet("border: 2px solid #ff3b30;")
         elif not live and self._live:
             self._live = False
             self._elapsed_base += time.monotonic() - self._live_since
             self._tick()
             self.clock.stop()
             self.live_badge.hide()
+            self.video.setStyleSheet("")
             self.set_paused(False)
 
     def reset_timer(self) -> None:
@@ -771,7 +780,7 @@ class MainWindow(QMainWindow):
     def _audio_panel(self) -> QGroupBox:
         box = QGroupBox("Audio")
         layout = QVBoxLayout(box)
-        self.mic_box = QComboBox()
+        self.mic_box = NoWheelComboBox()
         mics, default = list_mics()
         self.mic_box.addItem(PHONE_MIC)
         if mics:
@@ -867,7 +876,7 @@ class MainWindow(QMainWindow):
     def _presets_panel(self) -> QGroupBox:
         box = QGroupBox("Presets")
         layout = QVBoxLayout(box)
-        self.preset_box = QComboBox()
+        self.preset_box = NoWheelComboBox()
         layout.addWidget(self.preset_box)
         load_button = QPushButton("Load")
         load_button.clicked.connect(self.load_preset)
