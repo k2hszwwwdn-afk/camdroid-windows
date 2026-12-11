@@ -1201,7 +1201,11 @@ class MainWindow(QMainWindow):
             return
         device = find_virtual_camera()
         if device is None:
-            self.output_status.setText("No CamDroid virtual camera found. Run ./install.sh to set it up.")
+            self.output_status.setText(
+                "No CamDroid virtual camera found. Set it up once on this computer: "
+                "run install.sh from the CamDroid source folder (it creates the camera with sudo), "
+                "then open CamDroid again."
+            )
             return
         self.vcam = VirtualCamThread(device, self.latest_raw, lambda: self.live_settings)
         self.vcam.error.connect(self.on_vcam_error)
