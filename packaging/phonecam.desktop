@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=PhoneCam
+Name=CamDroid
 Comment=Use your phone as a webcam
 Exec=/home/bazzite/phonecam/.venv/bin/python /home/bazzite/phonecam/phonecam.py
 TryExec=/home/bazzite/phonecam/.venv/bin/python

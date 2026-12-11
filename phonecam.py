@@ -1,5 +1,6 @@
 """PhoneCam: view the Android phone's camera stream on this PC."""
 
+import json
 import os
 import socket
 import subprocess
@@ -12,10 +13,10 @@ from pathlib import Path
 import cv2
 import numpy as np
 from PySide6.QtCore import QEvent, QThread, QTimer, Qt, Signal
-from PySide6.QtGui import QImage, QKeySequence, QPixmap, QShortcut
+from PySide6.QtGui import QIcon, QImage, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QGroupBox, QHBoxLayout, QLabel, QMainWindow, QProgressBar,
-    QPushButton, QSlider, QVBoxLayout, QWidget,
+    QApplication, QCheckBox, QComboBox, QGroupBox, QHBoxLayout, QInputDialog, QLabel, QMainWindow,
+    QProgressBar, QPushButton, QSlider, QTabWidget, QVBoxLayout, QWidget,
 )
 
 PORT = 4748
@@ -23,10 +24,22 @@ WIDTH, HEIGHT = 3840, 2160
 VIRTUAL_CAMERA = "/dev/video0"
 OUT_W, OUT_H = 1920, 1080
 SNAPSHOT_DIR = Path.home() / "Pictures" / "PhoneCam"
+SETTINGS_FILE = Path.home() / ".config" / "phonecam" / "settings.json"
+ICON_FILE = Path(__file__).resolve().parent / "icons" / "phonecam.svg"
+DEFAULT_LOOK = {
+    "sharpness": 0, "tint": 0, "saturation": 0, "brightness": 0, "contrast": 0,
+    "bw": False, "rotation": 0, "gain_db": 0, "mute": False,
+}
 SOURCES = {
     "Phone (Wi-Fi)": ("192.168.1.210", False),
     "Phone (USB)": ("127.0.0.1", True),
 }
+CONTROL_PORT = 4749
+AUDIO_PORT = 4750
+PHONE_MIC = "Phone (audio)"
+PHONE_RESOLUTIONS = [("4K (3840x2160)", 3840, 2160), ("1080p (1920x1080)", 1920, 1080)]
+PHONE_BITRATES = [("10 Mbps", 10_000_000), ("20 Mbps", 20_000_000), ("40 Mbps", 40_000_000)]
+
 
 
 def _feed(sock: socket.socket, proc: subprocess.Popen) -> None:
@@ -78,6 +91,50 @@ def _slider(lo: int, hi: int, value: int) -> QSlider:
         lambda v: slider.setValue(0) if v != 0 and abs(v) <= SNAP_ZONE else None
     )
     return slider
+
+
+def set_quiet(widget, setter, value) -> None:
+    """Set a widget's value without firing its change signals (used when restoring saved state)."""
+    widget.blockSignals(True)
+    setter(value)
+    widget.blockSignals(False)
+
+
+def load_settings() -> dict:
+    try:
+        data = json.loads(SETTINGS_FILE.read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_settings(data: dict) -> None:
+    SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    SETTINGS_FILE.write_text(json.dumps(data, indent=2))
+
+
+class PhoneControlThread(QThread):
+    """Send one command line to the phone's control port. Only failures are reported."""
+
+    error = Signal(str)
+
+    def __init__(self, host: str, usb: bool, line: str) -> None:
+        super().__init__()
+        self.host = host
+        self.usb = usb
+        self.line = line
+
+    def run(self) -> None:
+        if self.usb:
+            subprocess.run(
+                ["adb", "forward", f"tcp:{CONTROL_PORT}", f"tcp:{CONTROL_PORT}"],
+                capture_output=True,
+            )
+        try:
+            with socket.create_connection((self.host, CONTROL_PORT), timeout=3) as sock:
+                sock.sendall((self.line + "\n").encode())
+        except OSError as exc:
+            self.error.emit(f"Could not change phone settings: {exc}")
 
 
 class StreamThread(QThread):
@@ -183,14 +240,20 @@ def list_mics() -> tuple[list[str], str]:
 
 
 class MicThread(QThread):
-    """Capture one microphone with ffmpeg and report its loudness as 0..1 for the level meter."""
+    """Capture one microphone with ffmpeg and report its loudness as 0..1 for the level meter.
 
-    level = Signal(float)
+    PHONE_MIC reads the phone's microphone over the network and retries while the phone is
+    unreachable, e.g. during a resolution change.
+    """
+
+    level = Signal(float)  # loudness in dBFS, floored at -60
     CHUNK_BYTES = 640  # 20 ms of 16 kHz mono 16-bit audio
 
-    def __init__(self, device: str) -> None:
+    def __init__(self, device: str, host: str = "", usb: bool = False) -> None:
         super().__init__()
         self.device = device
+        self.host = host
+        self.usb = usb
         self._stopping = False
         self._proc: subprocess.Popen | None = None
 
@@ -199,25 +262,38 @@ class MicThread(QThread):
         if self._proc is not None and self._proc.poll() is None:
             self._proc.kill()
 
+    def _input_args(self) -> list[str]:
+        if self.device == PHONE_MIC:
+            return ["-f", "s16le", "-ar", "16000", "-ac", "1", "-i", f"tcp://{self.host}:{AUDIO_PORT}"]
+        return ["-f", "pulse", "-i", self.device]
+
     def run(self) -> None:
-        self._proc = subprocess.Popen(
-            [
-                "ffmpeg", "-hide_banner", "-loglevel", "error",
-                "-f", "pulse", "-i", self.device,
-                "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1",
-            ],
-            stdout=subprocess.PIPE,
-        )
+        phone = self.device == PHONE_MIC
         while not self._stopping:
-            data = self._proc.stdout.read(self.CHUNK_BYTES)
-            if len(data) < self.CHUNK_BYTES:
+            if phone and self.usb:
+                subprocess.run(
+                    ["adb", "forward", f"tcp:{AUDIO_PORT}", f"tcp:{AUDIO_PORT}"],
+                    capture_output=True,
+                )
+            self._proc = subprocess.Popen(
+                ["ffmpeg", "-hide_banner", "-loglevel", "error", *self._input_args(),
+                 "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1"],
+                stdout=subprocess.PIPE,
+            )
+            while not self._stopping:
+                data = self._proc.stdout.read(self.CHUNK_BYTES)
+                if len(data) < self.CHUNK_BYTES:
+                    break
+                samples = np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0
+                rms = float(np.sqrt(np.mean(samples ** 2)))
+                db = 20.0 * np.log10(max(rms, 1e-6))
+                self.level.emit(max(-60.0, float(db)))
+            if self._proc.poll() is None:
+                self._proc.kill()
+            self._proc.wait()
+            if not phone:
                 break
-            samples = np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0
-            rms = float(np.sqrt(np.mean(samples ** 2)))
-            db = 20.0 * np.log10(max(rms, 1e-6))
-            self.level.emit(min(1.0, max(0.0, (db + 60.0) / 60.0)))
-        if self._proc.poll() is None:
-            self._proc.kill()
+            self.msleep(1000)
         self._proc.wait()
 
 
@@ -285,16 +361,17 @@ class VirtualCamThread(QThread):
             self.error.emit(f"Cannot start ffmpeg: {exc}")
             return
         last = -1
+        frame = None
         failure = None
         try:
             while not self._stopping:
                 serial, data = self.get_frame()
-                if data is None or serial == last:
-                    self.msleep(5)
-                    continue
-                last = serial
-                frame = render_frame(data, self.get_settings(), OUT_W, OUT_H)
-                self._proc.stdin.write(frame.tobytes())
+                if data is not None and serial != last:
+                    last = serial
+                    frame = render_frame(data, self.get_settings(), OUT_W, OUT_H)
+                if frame is not None:
+                    self._proc.stdin.write(frame.tobytes())
+                self.msleep(33)
         except (OSError, ValueError):
             failure = "Virtual camera stopped"
         finally:
@@ -309,7 +386,7 @@ class VirtualCamThread(QThread):
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("PhoneCam")
+        self.setWindowTitle("CamDroid")
         self.resize(960, 600)
 
         self.video = QLabel("Choose a source")
@@ -326,14 +403,13 @@ class MainWindow(QMainWindow):
         self._retired_mics: set[MicThread] = set()
         self.vcam: VirtualCamThread | None = None
         self._retired_vcams: set[VirtualCamThread] = set()
-        panels_layout = QHBoxLayout()
-        panels_layout.addWidget(self._source_panel())
-        panels_layout.addWidget(self._video_panel())
-        panels_layout.addWidget(self._image_panel())
-        panels_layout.addWidget(self._audio_panel())
-        panels_layout.addWidget(self._output_panel())
-        self.panels_widget = QWidget()
-        self.panels_widget.setLayout(panels_layout)
+        self.panels_widget = QTabWidget()
+        self.panels_widget.addTab(self._source_panel(), "Source")
+        self.panels_widget.addTab(self._video_panel(), "Video")
+        self.panels_widget.addTab(self._image_panel(), "Image")
+        self.panels_widget.addTab(self._audio_panel(), "Audio")
+        self.panels_widget.addTab(self._output_panel(), "Output")
+        self.panels_widget.addTab(self._presets_panel(), "Presets")
 
         self.fullscreen_button = QPushButton("Full screen")
         self.fullscreen_button.clicked.connect(self.toggle_fullscreen)
@@ -342,8 +418,39 @@ class MainWindow(QMainWindow):
         fullscreen_row.addStretch(1)
         fullscreen_row.addWidget(self.fullscreen_button)
 
+        self.timer_label = QLabel("00:00:00")
+        self.timer_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.timer_label.setStyleSheet("font-family: monospace; font-size: 16px;")
+        self.live_badge = QLabel("<span style='color:#ff3b30'>●</span> LIVE", self.video)
+        self.live_badge.setStyleSheet(
+            "background: rgba(0, 0, 0, 170); color: white; font-weight: bold;"
+            " padding: 4px 8px; border-radius: 4px;"
+        )
+        self.live_badge.hide()
+        self._live = False
+        self._live_since = 0.0
+        self.clock = QTimer(self)
+        self.clock.timeout.connect(self._tick)
+        self._paused = False
+        self._pause_frame: tuple[int, bytes | None] | None = None
+        self._paused_at = 0.0
+
+        self.pause_button = QPushButton("Pause")
+        self.pause_button.clicked.connect(lambda: self.set_paused(not self._paused))
+        metrics = self.pause_button.fontMetrics()
+        button_width = max(metrics.horizontalAdvance(t) for t in
+                           ("Pause", "Resume", "Full screen", "Exit full screen")) + 32
+        button_height = self.fullscreen_button.sizeHint().height()
+        for button in (self.pause_button, self.fullscreen_button):
+            button.setFixedSize(button_width, button_height)
+        pause_row = QHBoxLayout()
+        pause_row.addStretch(1)
+        pause_row.addWidget(self.pause_button)
+
         layout = QVBoxLayout()
         layout.addWidget(self.video, stretch=1)
+        layout.addWidget(self.timer_label)
+        layout.addLayout(pause_row)
         layout.addLayout(fullscreen_row)
         layout.addWidget(self.panels_widget)
         container = QWidget()
@@ -355,7 +462,26 @@ class MainWindow(QMainWindow):
         self._shown_serial = -1
         self._fps_since: float | None = None
         self._fps_serial = 0
+
+        data = load_settings()
+        self.presets: dict = data.get("presets") if isinstance(data.get("presets"), dict) else {}
+        self.apply_look(data.get("look") if isinstance(data.get("look"), dict) else {})
+        self.refresh_presets()
+        saved_source = data.get("source")
+        if saved_source in SOURCES:
+            set_quiet(self.source_box, self.source_box.setCurrentText, saved_source)
+        saved_mic = data.get("mic")
+        if saved_mic and self.mic_box.findText(saved_mic) >= 0:
+            set_quiet(self.mic_box, self.mic_box.setCurrentText, saved_mic)
+
         self.live_settings = self.current_settings()
+        stream = data.get("stream") if isinstance(data.get("stream"), dict) else {}
+        set_quiet(self.resolution_box, self.resolution_box.setCurrentIndex,
+                  int(stream.get("resolution", 0)))
+        set_quiet(self.bitrate_box, self.bitrate_box.setCurrentIndex,
+                  int(stream.get("bitrate", len(PHONE_BITRATES) - 1)))
+        self._control_threads: set[PhoneControlThread] = set()
+        self._stream_config_sent = False
         self.paint_timer = QTimer(self)
         self.paint_timer.timeout.connect(self.show_latest)
         self.paint_timer.start(33)
@@ -369,10 +495,70 @@ class MainWindow(QMainWindow):
         self.rotation_box = QComboBox()
         self.rotation_box.addItems(["0°", "90°", "180°", "270°"])
         layout.addWidget(self.rotation_box)
+        layout.addWidget(QLabel("Phone resolution"))
+        self.resolution_box = QComboBox()
+        self.resolution_box.addItems([name for name, _, _ in PHONE_RESOLUTIONS])
+        self.resolution_box.currentIndexChanged.connect(self.apply_stream_config)
+        layout.addWidget(self.resolution_box)
+        layout.addWidget(QLabel("Phone bitrate"))
+        self.bitrate_box = QComboBox()
+        self.bitrate_box.addItems([name for name, _ in PHONE_BITRATES])
+        self.bitrate_box.setCurrentIndex(len(PHONE_BITRATES) - 1)
+        self.bitrate_box.currentIndexChanged.connect(self.apply_stream_config)
+        layout.addWidget(self.bitrate_box)
         self.fps_label = QLabel("FPS: --")
         layout.addWidget(self.fps_label)
         layout.addStretch(1)
         return box
+
+    def apply_stream_config(self) -> None:
+        """Send the chosen phone resolution and bitrate; the phone restarts and the PC reconnects."""
+        if self.thread is None:
+            return
+        _, width, height = PHONE_RESOLUTIONS[self.resolution_box.currentIndex()]
+        _, bitrate = PHONE_BITRATES[self.bitrate_box.currentIndex()]
+        host, usb = SOURCES[self.source_box.currentText()]
+        control = PhoneControlThread(host, usb, f"SET {width} {height} {bitrate}")
+        control.error.connect(self.status.setText)
+        self._control_threads.add(control)
+        control.finished.connect(lambda t=control: self._control_threads.discard(t))
+        control.start()
+
+    def on_stream_status(self, text: str) -> None:
+        if text == "Streaming":
+            self.set_live(True)
+            text = "Live"
+            if not self._stream_config_sent:
+                self._stream_config_sent = True
+                self.status.setText(text)
+                self.apply_stream_config()
+                return
+        else:
+            self.set_live(False)
+            if text == "Connected, waiting for video":
+                text = "Waiting for video"
+        self.status.setText(text)
+
+    def set_live(self, live: bool) -> None:
+        """A new feed resets the timer; a dropped feed keeps the last time shown until the next one."""
+        if live and not self._live:
+            self._live = True
+            self._live_since = time.monotonic()
+            self.timer_label.setText("00:00:00")
+            self.clock.start(1000)
+            self.live_badge.show()
+        elif not live and self._live:
+            self._live = False
+            self._tick()
+            self.clock.stop()
+            self.live_badge.hide()
+            self.set_paused(False)
+
+    def _tick(self) -> None:
+        elapsed = int(time.monotonic() - self._live_since)
+        hours, rest = divmod(elapsed, 3600)
+        minutes, seconds = divmod(rest, 60)
+        self.timer_label.setText(f"{hours:02d}:{minutes:02d}:{seconds:02d}")
 
     def _image_panel(self) -> QGroupBox:
         box = QGroupBox("Image")
@@ -397,6 +583,7 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(box)
         self.mic_box = QComboBox()
         mics, default = list_mics()
+        self.mic_box.addItem(PHONE_MIC)
         if mics:
             self.mic_box.addItems(mics)
             if default in mics:
@@ -407,14 +594,18 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.mic_box)
         self.level_bar = QProgressBar()
         self.level_bar.setRange(0, 100)
-        self.level_bar.setTextVisible(False)
+        self.level_bar.setTextVisible(True)
+        self.level_bar.setFormat("-- dB")
         layout.addWidget(self.level_bar)
+        layout.addWidget(QLabel("Gain"))
+        self.gain_slider = _slider(-20, 20, 0)
+        self.gain_slider.setTickInterval(5)
+        self.gain_slider.valueChanged.connect(self._update_gain_label)
+        layout.addWidget(self.gain_slider)
+        self.gain_label = QLabel("0 dB")
+        layout.addWidget(self.gain_label)
         self.mute_check = QCheckBox("Mute")
         layout.addWidget(self.mute_check)
-        layout.addWidget(QLabel("Volume"))
-        self.volume_slider = _slider(0, 100, 100)
-        self.volume_slider.setTickInterval(10)
-        layout.addWidget(self.volume_slider)
         layout.addStretch(1)
         return box
 
@@ -429,16 +620,22 @@ class MainWindow(QMainWindow):
         self.level_bar.setValue(0)
         self.mic = None
         if name and name != "No microphone found":
-            self.mic = MicThread(name)
+            host, usb = SOURCES[self.source_box.currentText()]
+            self.mic = MicThread(name, host, usb)
             self.mic.level.connect(self.on_mic_level)
             self.mic.start()
 
-    def on_mic_level(self, level: float) -> None:
+    def on_mic_level(self, db: float) -> None:
         if self.mute_check.isChecked():
             self.level_bar.setValue(0)
+            self.level_bar.setFormat("Muted")
             return
-        gain = self.volume_slider.value() / 100.0
-        self.level_bar.setValue(int(min(1.0, level * gain) * 100))
+        adjusted = max(-60.0, min(0.0, db + self.gain_slider.value()))
+        self.level_bar.setValue(int((adjusted + 60.0) / 60.0 * 100))
+        self.level_bar.setFormat(f"{adjusted:.0f} dB")
+
+    def _update_gain_label(self) -> None:
+        self.gain_label.setText(f"{self.gain_slider.value():+d} dB" if self.gain_slider.value() else "0 dB")
 
     def _output_panel(self) -> QGroupBox:
         box = QGroupBox("Output")
@@ -456,13 +653,114 @@ class MainWindow(QMainWindow):
         return box
 
     def current_settings(self) -> dict:
+        return self.look_settings()
+
+    def look_settings(self) -> dict:
         s = {name.lower(): slider.value() for name, slider in self.sliders.items()}
         s["bw"] = self.bw_check.isChecked()
         s["rotation"] = self.rotation_box.currentIndex()
+        s["gain_db"] = self.gain_slider.value()
+        s["mute"] = self.mute_check.isChecked()
         return s
 
+    def apply_look(self, s: dict) -> None:
+        """Set the Image, Video, and Audio controls from a settings dict. Missing keys use defaults."""
+        value = {k: s.get(k, v) for k, v in DEFAULT_LOOK.items()}
+        for name, slider in self.sliders.items():
+            set_quiet(slider, slider.setValue, int(value[name.lower()]))
+        set_quiet(self.bw_check, self.bw_check.setChecked, bool(value["bw"]))
+        set_quiet(self.rotation_box, self.rotation_box.setCurrentIndex, int(value["rotation"]))
+        set_quiet(self.gain_slider, self.gain_slider.setValue, int(value["gain_db"]))
+        self._update_gain_label()
+        set_quiet(self.mute_check, self.mute_check.setChecked, bool(value["mute"]))
+
+    def _presets_panel(self) -> QGroupBox:
+        box = QGroupBox("Presets")
+        layout = QVBoxLayout(box)
+        self.preset_box = QComboBox()
+        layout.addWidget(self.preset_box)
+        load_button = QPushButton("Load")
+        load_button.clicked.connect(self.load_preset)
+        layout.addWidget(load_button)
+        save_button = QPushButton("Save as...")
+        save_button.clicked.connect(self.save_preset)
+        layout.addWidget(save_button)
+        delete_button = QPushButton("Delete")
+        delete_button.clicked.connect(self.delete_preset)
+        layout.addWidget(delete_button)
+        reset_button = QPushButton("Reset")
+        reset_button.clicked.connect(lambda: self.apply_look(DEFAULT_LOOK))
+        layout.addWidget(reset_button)
+        layout.addStretch(1)
+        return box
+
+    def refresh_presets(self, select: str | None = None) -> None:
+        self.preset_box.clear()
+        self.preset_box.addItems(sorted(self.presets))
+        if select is not None:
+            self.preset_box.setCurrentText(select)
+
+    def save_preset(self) -> None:
+        name, ok = QInputDialog.getText(self, "Save preset", "Preset name:")
+        name = name.strip()
+        if ok and name:
+            self.presets[name] = self.look_settings()
+            self.refresh_presets(select=name)
+            self.save_all()
+
+    def load_preset(self) -> None:
+        preset = self.presets.get(self.preset_box.currentText())
+        if preset is not None:
+            self.apply_look(preset)
+
+    def delete_preset(self) -> None:
+        name = self.preset_box.currentText()
+        if name in self.presets:
+            del self.presets[name]
+            self.refresh_presets()
+            self.save_all()
+
+    def save_all(self) -> None:
+        """Write the current source, microphone, look, and presets so the next launch restores them."""
+        try:
+            save_settings({
+                "source": self.source_box.currentText(),
+                "mic": self.mic_box.currentText(),
+                "stream": {
+                    "resolution": self.resolution_box.currentIndex(),
+                    "bitrate": self.bitrate_box.currentIndex(),
+                },
+                "look": self.look_settings(),
+                "presets": self.presets,
+            })
+        except OSError as exc:
+            self.status.setText(f"Could not save settings: {exc}")
+
     def latest_raw(self) -> tuple[int, bytes | None]:
+        """Newest frame, or the frozen frame while paused (preview, snapshots, and virtual camera use this)."""
+        if self._paused:
+            return self._pause_frame or (0, None)
         return self.thread.latest_frame() if self.thread is not None else (0, None)
+
+    def set_paused(self, paused: bool) -> None:
+        if paused == self._paused:
+            return
+        self._paused = paused
+        if paused:
+            self._pause_frame = self.thread.latest_frame() if self.thread is not None else None
+            self._paused_at = time.monotonic()
+            if self._live:
+                self._tick()
+                self.clock.stop()
+            self.pause_button.setText("Resume")
+            self.pause_button.setStyleSheet("background-color: #2e7d32; color: white;")
+        else:
+            self._pause_frame = None
+            if self._live:
+                self._live_since += time.monotonic() - self._paused_at
+                self.clock.start(1000)
+            self.pause_button.setText("Pause")
+            self.pause_button.setStyleSheet("")
 
     def toggle_virtual_camera(self) -> None:
         if self.vcam is not None:
@@ -523,16 +821,19 @@ class MainWindow(QMainWindow):
         self.thread = StreamThread(host, usb)
         self._shown_serial = -1
         self._fps_since = None
+        self.set_live(False)
         self.fps_label.setText("FPS: --")
-        self.thread.status.connect(self.status.setText)
+        self.thread.status.connect(self.on_stream_status)
         self.thread.start()
+        if self.mic is not None and self.mic.device == PHONE_MIC:
+            self.select_mic(PHONE_MIC)
 
     def show_latest(self) -> None:
         """Paint the newest frame at display rate; never queue frames behind a slow window."""
         self.live_settings = self.current_settings()
         if self.thread is None:
             return
-        serial, data = self.thread.latest_frame()
+        serial, data = self.latest_raw()
         if data is None or serial == self._shown_serial:
             return
         now = time.monotonic()
@@ -559,6 +860,8 @@ class MainWindow(QMainWindow):
         h, w = frame.shape[:2]
         image = QImage(frame.data, w, h, w * 3, QImage.Format.Format_BGR888).copy()
         self.video.setPixmap(QPixmap.fromImage(image))
+        self.live_badge.adjustSize()
+        self.live_badge.move(self.video.width() - self.live_badge.width() - 12, 12)
 
     def toggle_fullscreen(self) -> None:
         if self.isFullScreen():
@@ -579,9 +882,10 @@ class MainWindow(QMainWindow):
             self.fullscreen_button.setText("Exit full screen" if full else "Full screen")
 
     def closeEvent(self, event) -> None:
+        self.save_all()
         self._retire_vcam()
         for thread in [self.thread, *self._retired, self.mic, *self._retired_mics,
-                       *self._retired_vcams]:
+                       *self._retired_vcams, *self._control_threads]:
             if thread is not None:
                 thread.stop()
                 thread.wait()
@@ -590,7 +894,8 @@ class MainWindow(QMainWindow):
 
 def main() -> int:
     app = QApplication(sys.argv)
-    app.setApplicationName("PhoneCam")
+    app.setApplicationName("CamDroid")
+    app.setWindowIcon(QIcon(str(ICON_FILE)))
     window = MainWindow()
     window.show()
     return app.exec()
