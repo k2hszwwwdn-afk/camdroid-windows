@@ -4,7 +4,7 @@
   <name>CamDroid</name>
   <summary>Use your Android phone as a webcam</summary>
   <metadata_license>CC0-1.0</metadata_license>
-  <project_license>LicenseRef-proprietary</project_license>
+  <project_license>LicenseRef-CamDroid-Linux-Freeware</project_license>
   <description>
     <p>CamDroid shows your Android phone's camera on this computer, applies image and audio controls, and sends the result to a virtual camera for OBS and other apps.</p>
   </description>
