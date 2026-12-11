@@ -30,7 +30,7 @@ VIRTUAL_CAMERA = "/dev/video0"
 OUT_W, OUT_H = 1920, 1080
 SNAPSHOT_DIR = Path.home() / "Pictures" / "PhoneCam"
 SETTINGS_FILE = Path.home() / ".config" / "phonecam" / "settings.json"
-ICON_FILE = Path(__file__).resolve().parent / "icons" / "phonecam.svg"
+ICON_FILE = Path(__file__).resolve().parent / "icons" / "camdroid.png"
 DEFAULT_LOOK = {
     "sharpness": 0, "tint": 0, "saturation": 0, "brightness": 0, "contrast": 0,
     "bw": False, "rotation": 0, "gain_db": 0, "mute": False,
