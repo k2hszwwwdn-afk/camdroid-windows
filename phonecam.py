@@ -672,16 +672,21 @@ class MainWindow(QMainWindow):
         self.pause_button.clicked.connect(lambda: self.set_paused(not self._paused))
         self.stop_button = QPushButton("Stop")
         self.stop_button.clicked.connect(self.toggle_stream)
+        self.camera_front = False
+        self.camera_button = QPushButton("Front camera")
+        self.camera_button.clicked.connect(self.toggle_camera)
         metrics = self.pause_button.fontMetrics()
         button_width = max(metrics.horizontalAdvance(t) for t in
-                           ("Pause", "Resume", "Stop", "Play", "Full screen", "Exit full screen")) + 32
+                           ("Pause", "Resume", "Stop", "Play", "Front camera", "Back camera",
+                            "Full screen", "Exit full screen")) + 32
         button_height = self.fullscreen_button.sizeHint().height()
-        for button in (self.pause_button, self.stop_button, self.fullscreen_button):
+        for button in (self.pause_button, self.stop_button, self.camera_button, self.fullscreen_button):
             button.setFixedSize(button_width, button_height)
         self._set_play_mode(False)
         controls = QVBoxLayout()
         controls.addWidget(self.pause_button)
         controls.addWidget(self.stop_button)
+        controls.addWidget(self.camera_button)
         controls.addWidget(self.fullscreen_button)
 
         # Row 0 holds the buttons (left) and the feed, bottom-aligned with the buttons; row 1 holds the timer under the feed.
@@ -726,6 +731,8 @@ class MainWindow(QMainWindow):
                   int(stream.get("resolution", 0)))
         set_quiet(self.bitrate_box, self.bitrate_box.setCurrentIndex,
                   int(stream.get("bitrate", len(PHONE_BITRATES) - 1)))
+        self.camera_front = stream.get("camera") == "front"
+        self._set_camera_label()
         self._control_threads: set[PhoneControlThread] = set()
         self._stream_config_sent = False
         self.paint_timer = QTimer(self)
@@ -769,12 +776,23 @@ class MainWindow(QMainWindow):
         """Send the chosen phone resolution and bitrate; the phone restarts and the PC reconnects."""
         if self.thread is None:
             return
-        self._send_phone_command(f"SET {self._phone_size_and_bitrate()}")
+        self._send_phone_command(f"SET {self._phone_args()}")
 
-    def _phone_size_and_bitrate(self) -> str:
+    def _phone_args(self) -> str:
         _, width, height = PHONE_RESOLUTIONS[self.resolution_box.currentIndex()]
         _, bitrate = PHONE_BITRATES[self.bitrate_box.currentIndex()]
-        return f"{width} {height} {bitrate}"
+        return f"{width} {height} {bitrate} {'front' if self.camera_front else 'back'}"
+
+    def toggle_camera(self) -> None:
+        """Switch the phone between back and front cameras; a running stream restarts with the new one."""
+        self.camera_front = not self.camera_front
+        self._set_camera_label()
+        self.save_all()
+        if self.thread is not None:
+            self.apply_stream_config()
+
+    def _set_camera_label(self) -> None:
+        self.camera_button.setText("Back camera" if self.camera_front else "Front camera")
 
     def _send_phone_command(self, args: str) -> None:
         if self.source_box.currentText() == DESKTOP_SOURCE:
@@ -810,7 +828,7 @@ class MainWindow(QMainWindow):
 
     def start_stream(self) -> None:
         """Ask the phone to start with the current settings, then connect to it."""
-        self._send_phone_command(f"START {self._phone_size_and_bitrate()}")
+        self._send_phone_command(f"START {self._phone_args()}")
         self._set_play_mode(False)
         self.select_source(self.source_box.currentText())
 
@@ -1037,6 +1055,7 @@ class MainWindow(QMainWindow):
                 "stream": {
                     "resolution": self.resolution_box.currentIndex(),
                     "bitrate": self.bitrate_box.currentIndex(),
+                    "camera": "front" if self.camera_front else "back",
                 },
                 "look": self.look_settings(),
                 "presets": self.presets,
