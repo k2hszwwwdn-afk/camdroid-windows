@@ -987,6 +987,7 @@ class MainWindow(QMainWindow):
             if self._live:
                 self._tick()
                 self.clock.stop()
+            self.live_badge.hide()
             self.pause_button.setText("Resume")
             self.pause_button.setStyleSheet("background-color: #2e7d32; color: white;")
         else:
@@ -994,6 +995,7 @@ class MainWindow(QMainWindow):
             if self._live:
                 self._live_since += time.monotonic() - self._paused_at
                 self.clock.start(1000)
+                self.live_badge.show()
             self.pause_button.setText("Pause")
             self.pause_button.setStyleSheet("")
 
