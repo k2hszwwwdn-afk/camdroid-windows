@@ -21,7 +21,7 @@ from PySide6.QtCore import QEvent, QThread, QTimer, Qt, Signal
 from PySide6.QtGui import QIcon, QImage, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QInputDialog, QLabel,
-    QMainWindow, QProgressBar, QPushButton, QScrollArea, QSlider, QTabWidget, QVBoxLayout, QWidget,
+    QMainWindow, QProgressBar, QPushButton, QScrollArea, QSlider, QSplitter, QTabWidget, QVBoxLayout, QWidget,
 )
 
 PORT = 4748
@@ -699,8 +699,15 @@ class MainWindow(QMainWindow):
 
         layout = QVBoxLayout()
         layout.setContentsMargins(12, 12, 12, 12)
-        layout.addLayout(feed, stretch=1)
-        layout.addWidget(self.panels_widget, stretch=1)
+        feed_area = QWidget()
+        feed_area.setLayout(feed)
+        self.splitter = QSplitter(Qt.Orientation.Vertical)
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.addWidget(feed_area)
+        self.splitter.addWidget(self.panels_widget)
+        self.splitter.setStretchFactor(0, 3)
+        self.splitter.setStretchFactor(1, 1)
+        layout.addWidget(self.splitter)
         container = QWidget()
         container.setLayout(layout)
         self.setCentralWidget(container)
@@ -733,6 +740,9 @@ class MainWindow(QMainWindow):
                   int(stream.get("bitrate", len(PHONE_BITRATES) - 1)))
         self.camera_front = stream.get("camera") == "front"
         self._set_camera_label()
+        split = data.get("layout", {}).get("split") if isinstance(data.get("layout"), dict) else None
+        if isinstance(split, list) and len(split) == 2 and all(isinstance(n, int) and n > 0 for n in split):
+            self.splitter.setSizes(split)
         self._control_threads: set[PhoneControlThread] = set()
         self._stream_config_sent = False
         self.paint_timer = QTimer(self)
@@ -1060,6 +1070,7 @@ class MainWindow(QMainWindow):
                 "look": self.look_settings(),
                 "presets": self.presets,
                 "security": {"phone_fp": self.paired_fp},
+                "layout": {"split": self.splitter.sizes()},
             })
         except OSError as exc:
             self.status.setText(f"Could not save settings: {exc}")
