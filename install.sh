@@ -11,41 +11,45 @@ ICON_DIR="$HOME/.local/share/icons/hicolor/512x512/apps"
 FAMILY="${ID_LIKE:-} ${ID:-}"
 
 pkg_hint() {
-    # $1 = what is missing; prints the package name for this distro family
+    # $1 = missing command; prints the package to install on this distro family
+    local cmd="$1"
     case "$FAMILY" in
         *fedora*|*rhel*|*bazzite*)
-            case "$1" in
-                ffmpeg) echo "ffmpeg (RPM Fusion on Fedora)" ;;
-                v4l-utils|v4l2-ctl) echo "v4l-utils" ;;
+            case "$cmd" in
+                ffmpeg) echo "ffmpeg (RPM Fusion)" ;;
+                v4l2-ctl) echo "v4l-utils" ;;
                 adb) echo "android-tools" ;;
                 pactl) echo "pulseaudio-utils" ;;
                 v4l2loopback) echo "akmod-v4l2loopback (RPM Fusion)" ;;
                 gst-launch-1.0) echo "gstreamer1-tools gstreamer1-plugin-pipewire" ;;
-                *) echo "$1" ;;
+                *) echo "$cmd" ;;
             esac ;;
         *debian*|*ubuntu*)
-            case "$1" in
+            case "$cmd" in
+                python3) echo "python3 python3-venv" ;;
+                v4l2-ctl) echo "v4l-utils" ;;
                 adb) echo "adb" ;;
                 pactl) echo "pulseaudio-utils" ;;
                 v4l2loopback) echo "v4l2loopback-dkms v4l2loopback-utils" ;;
                 gst-launch-1.0) echo "gstreamer1.0-tools gstreamer1.0-pipewire" ;;
-                *) echo "$1" ;;
+                *) echo "$cmd" ;;
             esac ;;
         *arch*)
-            case "$1" in
+            case "$cmd" in
+                python3) echo "python" ;;
                 v4l2-ctl) echo "v4l-utils" ;;
                 adb) echo "android-tools" ;;
                 pactl) echo "libpulse" ;;
                 v4l2loopback) echo "v4l2loopback-dkms" ;;
                 gst-launch-1.0) echo "gstreamer gst-plugin-pipewire" ;;
-                *) echo "$1" ;;
+                *) echo "$cmd" ;;
             esac ;;
         *)
-            case "$1" in
+            case "$cmd" in
                 v4l2-ctl) echo "v4l-utils" ;;
-                adb) echo "adb (android-platform-tools)" ;;
+                adb) echo "adb (Android platform-tools)" ;;
                 pactl) echo "pulseaudio-utils" ;;
-                *) echo "$1" ;;
+                *) echo "$cmd" ;;
             esac ;;
     esac
 }
