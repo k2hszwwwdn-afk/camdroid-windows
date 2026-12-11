@@ -570,12 +570,12 @@ class MainWindow(QMainWindow):
         controls.addWidget(self.stop_button)
         controls.addWidget(self.fullscreen_button)
 
-        # Row 0 holds the feed and the buttons, bottom-aligned with the feed; row 1 holds the timer under the feed.
+        # Row 0 holds the buttons (left) and the feed, bottom-aligned with the buttons; row 1 holds the timer under the feed.
         feed = QGridLayout()
-        feed.addWidget(self.video, 0, 0)
-        feed.addLayout(controls, 0, 1, Qt.AlignmentFlag.AlignBottom)
-        feed.addWidget(self.timer_label, 1, 0, Qt.AlignmentFlag.AlignHCenter)
-        feed.setColumnStretch(0, 1)
+        feed.addLayout(controls, 0, 0, Qt.AlignmentFlag.AlignBottom)
+        feed.addWidget(self.video, 0, 1)
+        feed.addWidget(self.timer_label, 1, 1, Qt.AlignmentFlag.AlignHCenter)
+        feed.setColumnStretch(1, 1)
         feed.setRowStretch(0, 1)
 
         layout = QVBoxLayout()
