@@ -587,7 +587,7 @@ class MainWindow(QMainWindow):
 
         layout = QVBoxLayout()
         layout.setContentsMargins(12, 12, 12, 12)
-        layout.addLayout(feed, stretch=3)
+        layout.addLayout(feed, stretch=1)
         layout.addWidget(self.panels_widget, stretch=1)
         container = QWidget()
         container.setLayout(layout)
