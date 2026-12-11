@@ -18,8 +18,8 @@ import numpy as np
 from PySide6.QtCore import QEvent, QThread, QTimer, Qt, Signal
 from PySide6.QtGui import QIcon, QImage, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QGroupBox, QHBoxLayout, QInputDialog, QLabel, QMainWindow,
-    QProgressBar, QPushButton, QSlider, QTabWidget, QVBoxLayout, QWidget,
+    QApplication, QCheckBox, QComboBox, QFrame, QGroupBox, QHBoxLayout, QInputDialog, QLabel, QMainWindow,
+    QProgressBar, QPushButton, QScrollArea, QSlider, QTabWidget, QVBoxLayout, QWidget,
 )
 
 PORT = 4748
@@ -524,13 +524,13 @@ class MainWindow(QMainWindow):
         self.vcam: VirtualCamThread | None = None
         self._retired_vcams: set[VirtualCamThread] = set()
         self.panels_widget = QTabWidget()
-        self.panels_widget.addTab(self._source_panel(), "Source")
-        self.panels_widget.addTab(self._video_panel(), "Video")
-        self.panels_widget.addTab(self._image_panel(), "Image")
-        self.panels_widget.addTab(self._audio_panel(), "Audio")
-        self.panels_widget.addTab(self._output_panel(), "Output")
-        self.panels_widget.addTab(self._presets_panel(), "Presets")
-        self.panels_widget.addTab(self._security_panel(), "Security")
+        self.panels_widget.addTab(self._scrolled(self._source_panel()), "Source")
+        self.panels_widget.addTab(self._scrolled(self._video_panel()), "Video")
+        self.panels_widget.addTab(self._scrolled(self._image_panel()), "Image")
+        self.panels_widget.addTab(self._scrolled(self._audio_panel()), "Audio")
+        self.panels_widget.addTab(self._scrolled(self._output_panel()), "Output")
+        self.panels_widget.addTab(self._scrolled(self._presets_panel()), "Presets")
+        self.panels_widget.addTab(self._scrolled(self._security_panel()), "Security")
 
         self.fullscreen_button = QPushButton("Full screen")
         self.fullscreen_button.clicked.connect(self.toggle_fullscreen)
@@ -583,8 +583,8 @@ class MainWindow(QMainWindow):
 
         layout = QVBoxLayout()
         layout.setContentsMargins(12, 12, 12, 12)
-        layout.addLayout(top, stretch=1)
-        layout.addWidget(self.panels_widget)
+        layout.addLayout(top, stretch=3)
+        layout.addWidget(self.panels_widget, stretch=1)
         container = QWidget()
         container.setLayout(layout)
         self.setCentralWidget(container)
@@ -622,6 +622,14 @@ class MainWindow(QMainWindow):
         self.paint_timer.start(33)
         self.select_source(self.source_box.currentText())
         self.select_mic(self.mic_box.currentText())
+
+    def _scrolled(self, panel: QGroupBox) -> QScrollArea:
+        """Each control tab scrolls, so the tab bar can shrink and the feed gets the spare height."""
+        area = QScrollArea()
+        area.setWidgetResizable(True)
+        area.setFrameShape(QFrame.Shape.NoFrame)
+        area.setWidget(panel)
+        return area
 
     def _video_panel(self) -> QGroupBox:
         box = QGroupBox("Video")
