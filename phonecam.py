@@ -21,12 +21,13 @@ from PySide6.QtCore import QEvent, QRectF, QThread, QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QIcon, QImage, QKeySequence, QPainter, QPen, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QInputDialog, QLabel,
-    QMainWindow, QProgressBar, QPushButton, QScrollArea, QSlider, QSplitter, QTabWidget, QVBoxLayout, QWidget,
+    QLineEdit, QMainWindow, QProgressBar, QPushButton, QScrollArea, QSlider, QSplitter, QTabWidget,
+    QVBoxLayout, QWidget,
 )
 
 PORT = 4748
 WIDTH, HEIGHT = 3840, 2160
-VIRTUAL_CAMERA = "/dev/video0"
+VIRTUAL_CAMERA_LABELS = ("CamDroid", "PhoneCam")  # v4l2loopback card labels; install.sh sets "CamDroid"
 OUT_W, OUT_H = 1920, 1080
 SNAPSHOT_DIR = Path.home() / "Pictures" / "PhoneCam"
 SETTINGS_FILE = Path.home() / ".config" / "phonecam" / "settings.json"
@@ -37,7 +38,7 @@ DEFAULT_LOOK = {
 }
 DESKTOP_SOURCE = "Desktop"
 SOURCES = {
-    "Phone (Wi-Fi)": ("192.168.1.210", False),
+    "Phone (Wi-Fi)": ("", False),  # set from the Source tab; saved in settings
     "Phone (USB)": ("127.0.0.1", True),
     DESKTOP_SOURCE: ("", False),
 }
@@ -114,6 +115,18 @@ def load_settings() -> dict:
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
+
+
+def find_virtual_camera() -> str | None:
+    """The v4l2loopback device with a CamDroid label, found by name so the device number can change."""
+    for name_file in sorted(Path("/sys/class/video4linux").glob("video*/name")):
+        try:
+            label = name_file.read_text().strip()
+        except OSError:
+            continue
+        if label in VIRTUAL_CAMERA_LABELS:
+            return f"/dev/{name_file.parent.name}"
+    return None
 
 
 def save_settings(data: dict) -> None:
@@ -723,6 +736,10 @@ class MainWindow(QMainWindow):
         self.presets: dict = data.get("presets") if isinstance(data.get("presets"), dict) else {}
         security = data.get("security") if isinstance(data.get("security"), dict) else {}
         self.paired_fp: str | None = security.get("phone_fp") if isinstance(security.get("phone_fp"), str) else None
+        network = data.get("network") if isinstance(data.get("network"), dict) else {}
+        if isinstance(network.get("phone_ip"), str):
+            SOURCES["Phone (Wi-Fi)"] = (network["phone_ip"], False)
+            self.ip_edit.setText(network["phone_ip"])
         self.refresh_pair_status()
         self.apply_look(data.get("look") if isinstance(data.get("look"), dict) else {})
         self.refresh_presets()
@@ -1089,6 +1106,7 @@ class MainWindow(QMainWindow):
                 "look": self.look_settings(),
                 "presets": self.presets,
                 "security": {"phone_fp": self.paired_fp},
+                "network": {"phone_ip": SOURCES["Phone (Wi-Fi)"][0]},
                 "layout": {"split": self.splitter.sizes()},
             })
         except OSError as exc:
@@ -1181,14 +1199,15 @@ class MainWindow(QMainWindow):
         if self.vcam is not None:
             self._stop_virtual_camera("Off")
             return
-        if not os.path.exists(VIRTUAL_CAMERA):
-            self.output_status.setText(f"{VIRTUAL_CAMERA} not found. Load v4l2loopback first.")
+        device = find_virtual_camera()
+        if device is None:
+            self.output_status.setText("No CamDroid virtual camera found. Run ./install.sh to set it up.")
             return
-        self.vcam = VirtualCamThread(VIRTUAL_CAMERA, self.latest_raw, lambda: self.live_settings)
+        self.vcam = VirtualCamThread(device, self.latest_raw, lambda: self.live_settings)
         self.vcam.error.connect(self.on_vcam_error)
         self.vcam.start()
         self.vcam_button.setText("Stop virtual camera")
-        self.output_status.setText(f"Running on {VIRTUAL_CAMERA}")
+        self.output_status.setText(f"Running on {device}")
 
     def on_vcam_error(self, message: str) -> None:
         self._stop_virtual_camera(message)
@@ -1220,9 +1239,18 @@ class MainWindow(QMainWindow):
         box = QGroupBox("Source")
         layout = QVBoxLayout(box)
         layout.addWidget(self.source_box)
+        layout.addWidget(QLabel("Phone Wi-Fi IP (shown on the phone screen)"))
+        self.ip_edit = QLineEdit(SOURCES["Phone (Wi-Fi)"][0])
+        self.ip_edit.setPlaceholderText("e.g. 192.168.1.50")
+        self.ip_edit.editingFinished.connect(self.set_phone_ip)
+        layout.addWidget(self.ip_edit)
         layout.addWidget(self.status)
         layout.addStretch(1)
         return box
+
+    def set_phone_ip(self) -> None:
+        SOURCES["Phone (Wi-Fi)"] = (self.ip_edit.text().strip(), False)
+        self.save_all()
 
     def select_source(self, name: str) -> None:
         """Switch sources without blocking the GUI; the old thread winds down in the background."""
@@ -1242,6 +1270,11 @@ class MainWindow(QMainWindow):
             self.thread = DesktopThread(command)
         else:
             host, usb = SOURCES[name]
+            if name == "Phone (Wi-Fi)" and not host:
+                self.thread = None
+                self.set_live(False)
+                self.status.setText("Enter the phone's Wi-Fi IP on the Source tab")
+                return
             self.thread = StreamThread(host, usb, self.paired_fp)
         self._shown_serial = -1
         self._fps_since = None
