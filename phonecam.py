@@ -18,8 +18,8 @@ import numpy as np
 from PySide6.QtCore import QEvent, QThread, QTimer, Qt, Signal
 from PySide6.QtGui import QIcon, QImage, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QFrame, QGroupBox, QHBoxLayout, QInputDialog, QLabel, QMainWindow,
-    QProgressBar, QPushButton, QScrollArea, QSlider, QTabWidget, QVBoxLayout, QWidget,
+    QApplication, QCheckBox, QComboBox, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QInputDialog, QLabel,
+    QMainWindow, QProgressBar, QPushButton, QScrollArea, QSlider, QTabWidget, QVBoxLayout, QWidget,
 )
 
 PORT = 4748
@@ -566,24 +566,21 @@ class MainWindow(QMainWindow):
             button.setFixedSize(button_width, button_height)
         self._set_play_mode(False)
         controls = QVBoxLayout()
-        controls.addStretch(1)
         controls.addWidget(self.pause_button)
         controls.addWidget(self.stop_button)
         controls.addWidget(self.fullscreen_button)
 
-        feed_column = QVBoxLayout()
-        feed_column.addWidget(self.video, stretch=1)
-        feed_column.addWidget(self.timer_label)
-        # Keep the buttons' bottom edge level with the bottom of the feed, above the timer.
-        controls.addSpacing(self.timer_label.sizeHint().height() + feed_column.spacing())
-
-        top = QHBoxLayout()
-        top.addLayout(feed_column, stretch=1)
-        top.addLayout(controls)
+        # Row 0 holds the feed and the buttons, bottom-aligned with the feed; row 1 holds the timer under the feed.
+        feed = QGridLayout()
+        feed.addWidget(self.video, 0, 0)
+        feed.addLayout(controls, 0, 1, Qt.AlignmentFlag.AlignBottom)
+        feed.addWidget(self.timer_label, 1, 0, Qt.AlignmentFlag.AlignHCenter)
+        feed.setColumnStretch(0, 1)
+        feed.setRowStretch(0, 1)
 
         layout = QVBoxLayout()
         layout.setContentsMargins(12, 12, 12, 12)
-        layout.addLayout(top, stretch=3)
+        layout.addLayout(feed, stretch=3)
         layout.addWidget(self.panels_widget, stretch=1)
         container = QWidget()
         container.setLayout(layout)
