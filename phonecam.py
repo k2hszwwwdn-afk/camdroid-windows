@@ -1,8 +1,11 @@
 """PhoneCam: view the Android phone's camera stream on this PC."""
 
+import hashlib
+import hmac
 import json
 import os
 import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -36,6 +39,7 @@ SOURCES = {
 }
 CONTROL_PORT = 4749
 AUDIO_PORT = 4750
+PAIR_PORT = 4751
 PHONE_MIC = "Phone (audio)"
 PHONE_RESOLUTIONS = [("4K (3840x2160)", 3840, 2160), ("1080p (1920x1080)", 1920, 1080)]
 PHONE_BITRATES = [("10 Mbps", 10_000_000), ("20 Mbps", 20_000_000), ("40 Mbps", 40_000_000)]
@@ -113,16 +117,64 @@ def save_settings(data: dict) -> None:
     SETTINGS_FILE.write_text(json.dumps(data, indent=2))
 
 
+class NotPaired(OSError):
+    """The phone must be paired on the Security tab before the stream can connect."""
+
+
+def pc_identity() -> tuple[str, str]:
+    """This PC's TLS certificate and key; created once with openssl."""
+    folder = SETTINGS_FILE.parent
+    cert, key = folder / "pc-cert.pem", folder / "pc-key.pem"
+    if not (cert.exists() and key.exists()):
+        folder.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+             "-nodes", "-keyout", str(key), "-out", str(cert), "-days", "36500",
+             "-subj", "/CN=CamDroid-PC"],
+            check=True, capture_output=True,
+        )
+        key.chmod(0o600)
+    return str(cert), str(key)
+
+
+def pc_fingerprint() -> str:
+    cert, _ = pc_identity()
+    return hashlib.sha256(ssl.PEM_cert_to_DER_cert(Path(cert).read_text())).hexdigest()
+
+
+def open_phone(host: str, port: int, pinned: str | None, timeout: float) -> ssl.SSLSocket:
+    """Connect over TLS with this PC's certificate; the phone must show the pinned fingerprint."""
+    if pinned is None and port != PAIR_PORT:
+        raise NotPaired("Phone not paired: open the Security tab and pair it")
+    cert, key = pc_identity()
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE  # the phone is checked by fingerprint below, not by a CA
+    context.load_cert_chain(cert, key)
+    raw = socket.create_connection((host, port), timeout=timeout)
+    try:
+        sock = context.wrap_socket(raw)
+    except OSError:
+        raw.close()
+        raise
+    fingerprint = hashlib.sha256(sock.getpeercert(binary_form=True)).hexdigest()
+    if pinned is not None and fingerprint != pinned:
+        sock.close()
+        raise NotPaired("Phone certificate changed: pair it again on the Security tab")
+    return sock
+
+
 class PhoneControlThread(QThread):
     """Send one command line to the phone's control port. Only failures are reported."""
 
     error = Signal(str)
 
-    def __init__(self, host: str, usb: bool, line: str) -> None:
+    def __init__(self, host: str, usb: bool, line: str, pinned: str | None) -> None:
         super().__init__()
         self.host = host
         self.usb = usb
         self.line = line
+        self.pinned = pinned
 
     def run(self) -> None:
         if self.usb:
@@ -131,19 +183,54 @@ class PhoneControlThread(QThread):
                 capture_output=True,
             )
         try:
-            with socket.create_connection((self.host, CONTROL_PORT), timeout=3) as sock:
+            with open_phone(self.host, CONTROL_PORT, self.pinned, timeout=3) as sock:
                 sock.sendall((self.line + "\n").encode())
         except OSError as exc:
             self.error.emit(f"Could not change phone settings: {exc}")
 
 
-class StreamThread(QThread):
-    status = Signal(str)
+class PairThread(QThread):
+    """Prove the PIN to the phone. The proof covers both certificates, so a man-in-the-middle fails."""
 
-    def __init__(self, host: str, usb: bool) -> None:
+    done = Signal(bool, str)  # (paired, phone fingerprint or message)
+
+    def __init__(self, host: str, usb: bool, pin: str) -> None:
         super().__init__()
         self.host = host
         self.usb = usb
+        self.pin = pin
+
+    def run(self) -> None:
+        if self.usb:
+            subprocess.run(
+                ["adb", "forward", f"tcp:{PAIR_PORT}", f"tcp:{PAIR_PORT}"],
+                capture_output=True,
+            )
+        try:
+            with open_phone(self.host, PAIR_PORT, None, timeout=5) as sock:
+                phone_fp = hashlib.sha256(sock.getpeercert(binary_form=True)).hexdigest()
+                message = f"camdroid-pair|{phone_fp}|{pc_fingerprint()}".encode()
+                proof = hmac.new(self.pin.encode(), message, hashlib.sha256).hexdigest()
+                sock.sendall(f"PAIR {proof}\n".encode())
+                reply = sock.makefile("r").readline().strip()
+        except OSError as exc:
+            self.done.emit(False, f"Pairing failed: {exc}")
+            return
+        if reply == "OK":
+            self.done.emit(True, phone_fp)
+        else:
+            self.done.emit(False, "Wrong PIN, or the phone's pairing window is closed. "
+                                  "Tap Pair a PC on the phone and try again.")
+
+
+class StreamThread(QThread):
+    status = Signal(str)
+
+    def __init__(self, host: str, usb: bool, pinned: str | None) -> None:
+        super().__init__()
+        self.host = host
+        self.usb = usb
+        self.pinned = pinned
         self._stopping = False
         self._sock: socket.socket | None = None
         self._proc: subprocess.Popen | None = None
@@ -175,7 +262,7 @@ class StreamThread(QThread):
                     capture_output=True,
                 )
             try:
-                self._sock = socket.create_connection((self.host, PORT), timeout=5)
+                self._sock = open_phone(self.host, PORT, self.pinned, timeout=5)
             except OSError as exc:
                 self.status.emit(f"Cannot reach phone: {exc}")
                 self.msleep(1000)
@@ -249,51 +336,84 @@ class MicThread(QThread):
     level = Signal(float)  # loudness in dBFS, floored at -60
     CHUNK_BYTES = 640  # 20 ms of 16 kHz mono 16-bit audio
 
-    def __init__(self, device: str, host: str = "", usb: bool = False) -> None:
+    def __init__(self, device: str, host: str = "", usb: bool = False, pinned: str | None = None) -> None:
         super().__init__()
         self.device = device
         self.host = host
         self.usb = usb
+        self.pinned = pinned
         self._stopping = False
         self._proc: subprocess.Popen | None = None
+        self._sock: ssl.SSLSocket | None = None
 
     def stop(self) -> None:
         self._stopping = True
+        sock = self._sock
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
         if self._proc is not None and self._proc.poll() is None:
             self._proc.kill()
 
-    def _input_args(self) -> list[str]:
-        if self.device == PHONE_MIC:
-            return ["-f", "s16le", "-ar", "16000", "-ac", "1", "-i", f"tcp://{self.host}:{AUDIO_PORT}"]
-        return ["-f", "pulse", "-i", self.device]
-
     def run(self) -> None:
-        phone = self.device == PHONE_MIC
+        if self.device == PHONE_MIC:
+            self._run_phone()
+        else:
+            self._run_local()
+
+    def _emit_level(self, data: bytes) -> None:
+        samples = np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0
+        rms = float(np.sqrt(np.mean(samples ** 2)))
+        db = 20.0 * np.log10(max(rms, 1e-6))
+        self.level.emit(max(-60.0, float(db)))
+
+    def _run_phone(self) -> None:
         while not self._stopping:
-            if phone and self.usb:
+            if self.usb:
                 subprocess.run(
                     ["adb", "forward", f"tcp:{AUDIO_PORT}", f"tcp:{AUDIO_PORT}"],
                     capture_output=True,
                 )
-            self._proc = subprocess.Popen(
-                ["ffmpeg", "-hide_banner", "-loglevel", "error", *self._input_args(),
-                 "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1"],
-                stdout=subprocess.PIPE,
-            )
-            while not self._stopping:
-                data = self._proc.stdout.read(self.CHUNK_BYTES)
-                if len(data) < self.CHUNK_BYTES:
-                    break
-                samples = np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0
-                rms = float(np.sqrt(np.mean(samples ** 2)))
-                db = 20.0 * np.log10(max(rms, 1e-6))
-                self.level.emit(max(-60.0, float(db)))
-            if self._proc.poll() is None:
-                self._proc.kill()
-            self._proc.wait()
-            if not phone:
+            try:
+                sock = open_phone(self.host, AUDIO_PORT, self.pinned, timeout=3)
+            except OSError:
+                self.msleep(1000)
+                continue
+            self._sock = sock
+            sock.settimeout(None)
+            pending = b""
+            try:
+                while not self._stopping:
+                    data = sock.recv(self.CHUNK_BYTES)
+                    if not data:
+                        break
+                    pending += data
+                    while len(pending) >= self.CHUNK_BYTES:
+                        self._emit_level(pending[:self.CHUNK_BYTES])
+                        pending = pending[self.CHUNK_BYTES:]
+            except OSError:
+                pass
+            finally:
+                sock.close()
+                self._sock = None
+            if not self._stopping:
+                self.msleep(1000)
+
+    def _run_local(self) -> None:
+        self._proc = subprocess.Popen(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "pulse", "-i", self.device,
+             "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1"],
+            stdout=subprocess.PIPE,
+        )
+        while not self._stopping:
+            data = self._proc.stdout.read(self.CHUNK_BYTES)
+            if len(data) < self.CHUNK_BYTES:
                 break
-            self.msleep(1000)
+            self._emit_level(data)
+        if self._proc.poll() is None:
+            self._proc.kill()
         self._proc.wait()
 
 
@@ -410,6 +530,7 @@ class MainWindow(QMainWindow):
         self.panels_widget.addTab(self._audio_panel(), "Audio")
         self.panels_widget.addTab(self._output_panel(), "Output")
         self.panels_widget.addTab(self._presets_panel(), "Presets")
+        self.panels_widget.addTab(self._security_panel(), "Security")
 
         self.fullscreen_button = QPushButton("Full screen")
         self.fullscreen_button.clicked.connect(self.toggle_fullscreen)
@@ -473,6 +594,9 @@ class MainWindow(QMainWindow):
 
         data = load_settings()
         self.presets: dict = data.get("presets") if isinstance(data.get("presets"), dict) else {}
+        security = data.get("security") if isinstance(data.get("security"), dict) else {}
+        self.paired_fp: str | None = security.get("phone_fp") if isinstance(security.get("phone_fp"), str) else None
+        self.refresh_pair_status()
         self.apply_look(data.get("look") if isinstance(data.get("look"), dict) else {})
         self.refresh_presets()
         saved_source = data.get("source")
@@ -532,7 +656,7 @@ class MainWindow(QMainWindow):
 
     def _send_phone_command(self, args: str) -> None:
         host, usb = SOURCES[self.source_box.currentText()]
-        control = PhoneControlThread(host, usb, args)
+        control = PhoneControlThread(host, usb, args, self.paired_fp)
         control.error.connect(self.status.setText)
         self._control_threads.add(control)
         control.finished.connect(lambda t=control: self._control_threads.discard(t))
@@ -679,7 +803,7 @@ class MainWindow(QMainWindow):
         self.mic = None
         if name and name != "No microphone found":
             host, usb = SOURCES[self.source_box.currentText()]
-            self.mic = MicThread(name, host, usb)
+            self.mic = MicThread(name, host, usb, self.paired_fp)
             self.mic.level.connect(self.on_mic_level)
             self.mic.start()
 
@@ -790,9 +914,62 @@ class MainWindow(QMainWindow):
                 },
                 "look": self.look_settings(),
                 "presets": self.presets,
+                "security": {"phone_fp": self.paired_fp},
             })
         except OSError as exc:
             self.status.setText(f"Could not save settings: {exc}")
+
+    def _security_panel(self) -> QGroupBox:
+        box = QGroupBox("Security")
+        layout = QVBoxLayout(box)
+        self.pair_status = QLabel()
+        self.pair_status.setWordWrap(True)
+        layout.addWidget(self.pair_status)
+        layout.addWidget(QLabel("All video, audio, and control traffic is encrypted with TLS. "
+                                "Only a phone paired with a PIN can connect."))
+        pair_button = QPushButton("Pair phone...")
+        pair_button.clicked.connect(self.pair_phone)
+        unpair_button = QPushButton("Unpair phone")
+        unpair_button.clicked.connect(self.unpair_phone)
+        layout.addWidget(pair_button)
+        layout.addWidget(unpair_button)
+        layout.addStretch(1)
+        return box
+
+    def refresh_pair_status(self) -> None:
+        if self.paired_fp is None:
+            self.pair_status.setText("Not paired. On the phone, tap Pair a PC, then Pair phone here.")
+        else:
+            self.pair_status.setText(f"Paired (phone fingerprint {self.paired_fp[:16]}...)")
+
+    def pair_phone(self) -> None:
+        pin, ok = QInputDialog.getText(self, "Pair phone", "PIN shown on the phone:")
+        pin = pin.strip()
+        if not ok or not pin:
+            return
+        host, usb = SOURCES[self.source_box.currentText()]
+        thread = PairThread(host, usb, pin)
+        thread.done.connect(self.on_pair_done)
+        self._control_threads.add(thread)
+        thread.finished.connect(lambda t=thread: self._control_threads.discard(t))
+        thread.start()
+
+    def on_pair_done(self, paired: bool, text: str) -> None:
+        if not paired:
+            self.pair_status.setText(text)
+            return
+        self.paired_fp = text
+        self.refresh_pair_status()
+        self.save_all()
+        if self.thread is not None:  # reconnect so the stream uses the new pin
+            self.select_source(self.source_box.currentText())
+
+    def unpair_phone(self) -> None:
+        self.paired_fp = None
+        self.refresh_pair_status()
+        self.save_all()
+        if self.thread is not None:
+            self.select_source(self.source_box.currentText())
 
     def latest_raw(self) -> tuple[int, bytes | None]:
         """Newest frame, or the frozen frame while paused (preview, snapshots, and virtual camera use this)."""
@@ -876,7 +1053,7 @@ class MainWindow(QMainWindow):
             self._retired.add(old)
             old.finished.connect(lambda t=old: self._retired.discard(t))
         host, usb = SOURCES[name]
-        self.thread = StreamThread(host, usb)
+        self.thread = StreamThread(host, usb, self.paired_fp)
         self._shown_serial = -1
         self._fps_since = None
         self.set_live(False)
