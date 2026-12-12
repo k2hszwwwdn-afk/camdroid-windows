@@ -43,6 +43,7 @@ OUT_W, OUT_H = 1920, 1080
 SNAPSHOT_DIR = Path.home() / "Pictures" / "PhoneCam"
 SETTINGS_FILE = Path.home() / ".config" / "phonecam" / "settings.json"
 ICON_FILE = Path(__file__).resolve().parent / "icons" / "camdroid.png"
+MASCOT_FILE = Path(__file__).resolve().parent / "icons" / "camdroid_mascot.png"
 DEFAULT_LOOK = {
     "sharpness": 0, "tint": 0, "saturation": 0, "brightness": 0, "contrast": 0,
     "bw": False, "rotation": 0, "gain_db": 0, "mute": False,
@@ -936,6 +937,11 @@ class MainWindow(QMainWindow):
             button.setFixedSize(button_width, button_height)
         self._set_play_mode(False)
         controls = QVBoxLayout()
+        mascot = QLabel()
+        mascot_pixmap = QPixmap(str(MASCOT_FILE))
+        if not mascot_pixmap.isNull():
+            mascot.setPixmap(mascot_pixmap.scaledToWidth(button_width, Qt.TransformationMode.SmoothTransformation))
+        controls.addWidget(mascot, 0, Qt.AlignmentFlag.AlignHCenter)
         controls.addWidget(self.pause_button)
         controls.addWidget(self.stop_button)
         controls.addWidget(self.camera_button)
