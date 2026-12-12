@@ -1,5 +1,6 @@
 """PhoneCam: view the Android phone's camera stream on this PC."""
 
+import ctypes
 import hashlib
 import hmac
 import json
@@ -19,7 +20,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 from PySide6.QtCore import QEvent, QRectF, QThread, QTimer, Qt, Signal
-from PySide6.QtGui import QColor, QIcon, QImage, QKeySequence, QPainter, QPen, QPixmap, QShortcut
+from PySide6.QtGui import QColor, QIcon, QImage, QKeySequence, QPainter, QPalette, QPen, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QInputDialog, QLabel,
     QLineEdit, QMainWindow, QProgressBar, QPushButton, QScrollArea, QSlider, QSplitter, QTabWidget,
@@ -622,6 +623,134 @@ class VirtualCamThread(QThread):
 
 SCREEN_HELPER = Path(__file__).resolve().parent / "screen_share.py"
 DESKTOP_FPS = 15
+UNITY_CAPTURE_DEVICE = "Unity Video Capture"
+
+
+class UnityCaptureSender:
+    """Writes RGBA frames into the shared memory of the Unity Capture DirectShow filter (capture 0).
+
+    The filter creates the mutex, events and mapping while an app has the camera open, so this
+    sender only works while that app is receiving. Layout follows Source/shared.inl in schellingb/UnityCapture.
+    """
+
+    HEADER_BYTES = 32
+    FORMAT_UINT8 = 0
+    SYNCHRONIZE = 0x00100000
+    EVENT_MODIFY_STATE = 0x0002
+    FILE_MAP_WRITE = 0x0002
+    INFINITE = 0xFFFFFFFF
+
+    def __init__(self) -> None:
+        self._k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k = self._k32
+        handle = ctypes.c_void_p
+        k.OpenMutexA.restype = handle
+        k.OpenMutexA.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_char_p]
+        k.OpenEventA.restype = handle
+        k.OpenEventA.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_char_p]
+        k.OpenFileMappingA.restype = handle
+        k.OpenFileMappingA.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_char_p]
+        k.CreateEventA.restype = handle
+        k.CreateEventA.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_char_p]
+        k.MapViewOfFile.restype = ctypes.c_void_p
+        k.MapViewOfFile.argtypes = [handle, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_size_t]
+        k.UnmapViewOfFile.argtypes = [ctypes.c_void_p]
+        k.WaitForSingleObject.argtypes = [handle, ctypes.c_uint32]
+        k.ReleaseMutex.argtypes = [handle]
+        k.SetEvent.argtypes = [handle]
+        k.CloseHandle.argtypes = [handle]
+        self._view: int | None = None
+        self._mutex = self._event_sent = self._event_want = self._mapping = None
+
+    def _open(self) -> bool:
+        """Open what the filter has created so far. The filter needs our 'Want' event before it can create the rest,
+        so we create that one ourselves and keep every handle we get between calls."""
+        k = self._k32
+        if self._view is not None:
+            return True
+        if self._mutex is None:
+            self._mutex = k.OpenMutexA(self.SYNCHRONIZE, False, b"UnityCapture_Mutx")
+        if self._event_want is None:
+            self._event_want = k.CreateEventA(None, False, False, b"UnityCapture_Want")
+        if self._event_sent is None:
+            self._event_sent = k.OpenEventA(self.EVENT_MODIFY_STATE, False, b"UnityCapture_Sent")
+        if self._mapping is None:
+            self._mapping = k.OpenFileMappingA(self.FILE_MAP_WRITE, False, b"UnityCapture_Data")
+        if not (self._mutex and self._event_want and self._event_sent and self._mapping):
+            return False
+        self._view = k.MapViewOfFile(self._mapping, self.FILE_MAP_WRITE, 0, 0, 0)
+        return bool(self._view)
+
+    def ready(self) -> bool:
+        return self._open()
+
+    def send(self, rgba: np.ndarray) -> None:
+        """Copy one frame into the filter's buffer; the filter shows it as its next frame."""
+        k = self._k32
+        height, width = rgba.shape[:2]
+        # The filter expects bottom-up rows, so flip the frame before copying it in.
+        data = np.ascontiguousarray(rgba[::-1]).tobytes()
+        view = self._view
+        k.WaitForSingleObject(self._mutex, self.INFINITE)
+        try:
+            header = (ctypes.c_int32 * 8).from_address(view + 4)
+            header[0] = width
+            header[1] = height
+            header[2] = width
+            header[3] = self.FORMAT_UINT8
+            header[4] = 0
+            header[5] = 0
+            header[6] = 1000
+            ctypes.memmove(view + self.HEADER_BYTES, data, len(data))
+        finally:
+            k.ReleaseMutex(self._mutex)
+        k.SetEvent(self._event_sent)
+
+    def close(self) -> None:
+        k = self._k32
+        if self._view is not None:
+            k.UnmapViewOfFile(self._view)
+            self._view = None
+        for h in (self._mutex, self._event_want, self._event_sent, self._mapping):
+            if h:
+                k.CloseHandle(h)
+        self._mutex = self._event_want = self._event_sent = self._mapping = None
+
+
+class UnityCaptureThread(QThread):
+    """Windows virtual camera: sends rendered frames to the Unity Capture filter, shown as 'Unity Video Capture'."""
+
+    error = Signal(str)
+
+    def __init__(self, device: str, get_frame, get_settings) -> None:
+        super().__init__()
+        self.device = device
+        self.get_frame = get_frame
+        self.get_settings = get_settings
+        self._stopping = False
+
+    def stop(self) -> None:
+        self._stopping = True
+
+    def run(self) -> None:
+        sender = UnityCaptureSender()
+        last = -1
+        try:
+            while not self._stopping:
+                if not sender.ready():
+                    self.msleep(200)
+                    continue
+                serial, data = self.get_frame()
+                if data is not None and serial != last:
+                    last = serial
+                    frame = render_frame(data, self.get_settings(), OUT_W, OUT_H)
+                    sender.send(cv2.cvtColor(frame, cv2.COLOR_BGR2RGBA))
+                self.msleep(33)
+        except (OSError, ValueError) as exc:
+            if not self._stopping:
+                self.error.emit(f"Virtual camera stopped: {exc}")
+        finally:
+            sender.close()
 
 
 def _python_with_gi() -> str | None:
@@ -1305,25 +1434,30 @@ class MainWindow(QMainWindow):
             self.pause_button.setStyleSheet("")
 
     def toggle_virtual_camera(self) -> None:
-        if os.name == "nt":
-            self.output_status.setText("The virtual camera is not available on Windows yet.")
-            return
         if self.vcam is not None:
             self._stop_virtual_camera("Off")
             return
-        device = find_virtual_camera()
-        if device is None:
+        if os.name == "nt":
+            device = UNITY_CAPTURE_DEVICE
+            thread = UnityCaptureThread(device, self.latest_raw, lambda: self.live_settings)
             self.output_status.setText(
-                "No CamDroid virtual camera found. Set it up once on this computer: "
-                "run install.sh from the CamDroid source folder (it creates the camera with sudo), "
-                "then open CamDroid again."
+                f"Waiting for an app to open '{device}'. Install Unity Capture first if it's missing."
             )
-            return
-        self.vcam = VirtualCamThread(device, self.latest_raw, lambda: self.live_settings)
+        else:
+            device = find_virtual_camera()
+            if device is None:
+                self.output_status.setText(
+                    "No CamDroid virtual camera found. Set it up once on this computer: "
+                    "run install.sh from the CamDroid source folder (it creates the camera with sudo), "
+                    "then open CamDroid again."
+                )
+                return
+            thread = VirtualCamThread(device, self.latest_raw, lambda: self.live_settings)
+            self.output_status.setText(f"Running on {device}")
+        self.vcam = thread
         self.vcam.error.connect(self.on_vcam_error)
         self.vcam.start()
         self.vcam_button.setText("Stop virtual camera")
-        self.output_status.setText(f"Running on {device}")
 
     def on_vcam_error(self, message: str) -> None:
         self._stop_virtual_camera(message)
@@ -1485,8 +1619,41 @@ class MainWindow(QMainWindow):
         super().closeEvent(event)
 
 
+def apply_windows_theme(app: QApplication) -> None:
+    """Follow the Windows light or dark setting, and switch live when it changes."""
+    app.setStyle("Fusion")
+
+    def apply(scheme) -> None:
+        if scheme != Qt.ColorScheme.Dark:
+            app.setPalette(app.style().standardPalette())
+            return
+        palette = QPalette()
+        palette.setColor(QPalette.ColorRole.Window, QColor(32, 32, 32))
+        palette.setColor(QPalette.ColorRole.WindowText, QColor(235, 235, 235))
+        palette.setColor(QPalette.ColorRole.Base, QColor(24, 24, 24))
+        palette.setColor(QPalette.ColorRole.AlternateBase, QColor(40, 40, 40))
+        palette.setColor(QPalette.ColorRole.ToolTipBase, QColor(40, 40, 40))
+        palette.setColor(QPalette.ColorRole.ToolTipText, QColor(235, 235, 235))
+        palette.setColor(QPalette.ColorRole.Text, QColor(235, 235, 235))
+        palette.setColor(QPalette.ColorRole.Button, QColor(45, 45, 45))
+        palette.setColor(QPalette.ColorRole.ButtonText, QColor(235, 235, 235))
+        palette.setColor(QPalette.ColorRole.BrightText, QColor(255, 80, 80))
+        palette.setColor(QPalette.ColorRole.Highlight, QColor(46, 125, 50))
+        palette.setColor(QPalette.ColorRole.HighlightedText, QColor(255, 255, 255))
+        palette.setColor(QPalette.ColorRole.Link, QColor(120, 180, 255))
+        palette.setColor(QPalette.ColorRole.PlaceholderText, QColor(150, 150, 150))
+        for role in (QPalette.ColorRole.Text, QPalette.ColorRole.WindowText, QPalette.ColorRole.ButtonText):
+            palette.setColor(QPalette.ColorGroup.Disabled, role, QColor(120, 120, 120))
+        app.setPalette(palette)
+
+    apply(app.styleHints().colorScheme())
+    app.styleHints().colorSchemeChanged.connect(apply)
+
+
 def main() -> int:
     app = QApplication(sys.argv)
+    if os.name == "nt":
+        apply_windows_theme(app)
     # No installed desktop file has this name, so the taskbar uses the window icon and shows the live dot.
     if sys.platform.startswith("linux"):
         app.setDesktopFileName("camdroid-window")

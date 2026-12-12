@@ -34,3 +34,10 @@ Open **CamDroid** from your application menu, or run:
    - **Desktop:** shares this screen. On Wayland, KDE or GNOME asks you to approve sharing once.
 
 All traffic between the PC and phone is TLS-encrypted, and only paired PCs can connect.
+
+## Windows
+
+1. Install Python 3.12 and ffmpeg (for example `winget install Python.Python.3.12` and `winget install Gyan.FFmpeg`).
+2. Build with `build-windows.ps1` (creates `dist\CamDroid.exe`), or run `phonecam.py` with Python.
+3. For the virtual camera, install [Unity Capture](https://github.com/schellingb/UnityCapture) once. Download the repo, then in an Administrator prompt run `regsvr32 Install\UnityCaptureFilter64.dll` from the downloaded folder. The camera shows up as "Unity Video Capture" in other apps, including OBS.
+4. Use "Start virtual camera" in CamDroid. The feed reaches "Unity Video Capture" while an app has that camera open.
