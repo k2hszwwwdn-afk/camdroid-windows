@@ -2,3 +2,4 @@ PySide6==6.12.1
 opencv-python-headless==5.1.0.95
 numpy==2.5.5
 zeroconf==0.154.1
+cryptography==51.0.1

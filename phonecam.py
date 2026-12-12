@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -138,18 +139,50 @@ class NotPaired(OSError):
     """The phone must be paired on the Security tab before the stream can connect."""
 
 
-def pc_identity() -> tuple[str, str]:
-    """This PC's TLS certificate and key; created once with openssl."""
-    folder = SETTINGS_FILE.parent
-    cert, key = folder / "pc-cert.pem", folder / "pc-key.pem"
-    if not (cert.exists() and key.exists()):
-        folder.mkdir(parents=True, exist_ok=True)
+def _make_identity(cert: Path, key: Path) -> None:
+    """Self-signed P-256 certificate: openssl when installed, otherwise the cryptography package (Windows)."""
+    try:
         subprocess.run(
             ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
              "-nodes", "-keyout", str(key), "-out", str(cert), "-days", "36500",
              "-subj", "/CN=CamDroid-PC"],
             check=True, capture_output=True,
         )
+        return
+    except FileNotFoundError:
+        pass
+    from datetime import timedelta, timezone
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    private = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "CamDroid-PC")])
+    now = datetime.now(timezone.utc)
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(private.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now)
+        .not_valid_after(now + timedelta(days=36500))
+        .sign(private, hashes.SHA256())
+    )
+    key.write_bytes(private.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    cert.write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
+
+
+def pc_identity() -> tuple[str, str]:
+    """This PC's TLS certificate and key; created once."""
+    folder = SETTINGS_FILE.parent
+    cert, key = folder / "pc-cert.pem", folder / "pc-key.pem"
+    if not (cert.exists() and key.exists()):
+        folder.mkdir(parents=True, exist_ok=True)
+        _make_identity(cert, key)
         key.chmod(0o600)
     return str(cert), str(key)
 
@@ -368,8 +401,23 @@ class StreamThread(QThread):
             self._proc = None
 
 
+def _dshow_mics() -> tuple[list[str], str]:
+    """Windows: audio capture devices from ffmpeg's DirectShow listing."""
+    try:
+        listing = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"],
+            capture_output=True, text=True, timeout=10,
+        ).stderr
+    except (OSError, subprocess.SubprocessError):
+        return [], ""
+    names = re.findall(r'"([^"]+)" \(audio\)', listing)
+    return names, (names[0] if names else "")
+
+
 def list_mics() -> tuple[list[str], str]:
     """Return (input device names, default input) from PipeWire/PulseAudio, skipping monitor sources."""
+    if os.name == "nt":
+        return _dshow_mics()
     try:
         listing = subprocess.run(
             ["pactl", "list", "short", "sources"], capture_output=True, text=True, timeout=3,
@@ -460,8 +508,10 @@ class MicThread(QThread):
                 self.msleep(1000)
 
     def _run_local(self) -> None:
+        source = ["-f", "dshow", "-i", f"audio={self.device}"] if os.name == "nt" \
+            else ["-f", "pulse", "-i", self.device]
         self._proc = subprocess.Popen(
-            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "pulse", "-i", self.device,
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", *source,
              "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1"],
             stdout=subprocess.PIPE,
         )
@@ -590,6 +640,14 @@ def _ffmpeg_has_device(name: str) -> bool:
 
 def desktop_command() -> tuple[list[str] | None, str]:
     """Return a command that writes raw BGR frames to stdout, or (None, reason) if this system can't capture."""
+    scale = (f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease,"
+             f"pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2")
+    if os.name == "nt":
+        if shutil.which("ffmpeg"):
+            return ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "gdigrab",
+                    "-framerate", str(DESKTOP_FPS), "-i", "desktop", "-vf", scale,
+                    "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"], ""
+        return None, "Desktop capture needs ffmpeg on PATH."
     wayland = os.environ.get("XDG_SESSION_TYPE") == "wayland" or bool(os.environ.get("WAYLAND_DISPLAY"))
     if wayland:
         python = _python_with_gi()
@@ -602,9 +660,7 @@ def desktop_command() -> tuple[list[str] | None, str]:
     display = os.environ.get("DISPLAY")
     if display and shutil.which("ffmpeg") and _ffmpeg_has_device("x11grab"):
         return ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "x11grab", "-framerate", str(DESKTOP_FPS),
-                "-i", display, "-vf",
-                f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease,"
-                f"pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2",
+                "-i", display, "-vf", scale,
                 "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"], ""
     return None, "No desktop capture here: use an X11 session with ffmpeg, or Wayland with the portal setup."
 
@@ -635,7 +691,10 @@ class DesktopThread(QThread):
         # The helper and GStreamer share a process group, so one signal stops both.
         if self._proc is not None and self._proc.poll() is None:
             try:
-                os.killpg(self._proc.pid, signal.SIGTERM)
+                if os.name == "nt":
+                    self._proc.kill()
+                else:
+                    os.killpg(self._proc.pid, signal.SIGTERM)
             except OSError:
                 pass
 
@@ -1237,6 +1296,9 @@ class MainWindow(QMainWindow):
             self.pause_button.setStyleSheet("")
 
     def toggle_virtual_camera(self) -> None:
+        if os.name == "nt":
+            self.output_status.setText("The virtual camera is not available on Windows yet.")
+            return
         if self.vcam is not None:
             self._stop_virtual_camera("Off")
             return
@@ -1417,7 +1479,8 @@ class MainWindow(QMainWindow):
 def main() -> int:
     app = QApplication(sys.argv)
     # No installed desktop file has this name, so the taskbar uses the window icon and shows the live dot.
-    app.setDesktopFileName("camdroid-window")
+    if sys.platform.startswith("linux"):
+        app.setDesktopFileName("camdroid-window")
     app.setApplicationName("CamDroid")
     app.setWindowIcon(QIcon(str(ICON_FILE)))
     window = MainWindow()

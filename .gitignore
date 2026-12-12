@@ -4,3 +4,8 @@ __pycache__/
 build/
 dist/
 *.spec
+venv/
+dist/
+build/
+*.spec
+__pycache__/
