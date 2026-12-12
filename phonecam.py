@@ -44,6 +44,7 @@ SNAPSHOT_DIR = Path.home() / "Pictures" / "PhoneCam"
 SETTINGS_FILE = Path.home() / ".config" / "phonecam" / "settings.json"
 ICON_FILE = Path(__file__).resolve().parent / "icons" / "camdroid.png"
 MASCOT_FILE = Path(__file__).resolve().parent / "icons" / "camdroid_mascot.png"
+MASCOT_LIVE_FILE = Path(__file__).resolve().parent / "icons" / "camdroid_mascot_live.png"
 DEFAULT_LOOK = {
     "sharpness": 0, "tint": 0, "saturation": 0, "brightness": 0, "contrast": 0,
     "bw": False, "rotation": 0, "gain_db": 0, "mute": False,
@@ -937,11 +938,13 @@ class MainWindow(QMainWindow):
             button.setFixedSize(button_width, button_height)
         self._set_play_mode(False)
         controls = QVBoxLayout()
-        mascot = QLabel()
-        mascot_pixmap = QPixmap(str(MASCOT_FILE))
-        if not mascot_pixmap.isNull():
-            mascot.setPixmap(mascot_pixmap.scaledToWidth(button_width, Qt.TransformationMode.SmoothTransformation))
-        controls.addWidget(mascot, 0, Qt.AlignmentFlag.AlignHCenter)
+        self.mascot = QLabel()
+        self._mascot_idle = QPixmap(str(MASCOT_FILE)).scaledToWidth(
+            button_width, Qt.TransformationMode.SmoothTransformation)
+        self._mascot_live = QPixmap(str(MASCOT_LIVE_FILE)).scaledToWidth(
+            button_width, Qt.TransformationMode.SmoothTransformation)
+        self.mascot.setPixmap(self._mascot_idle)
+        controls.addWidget(self.mascot, 0, Qt.AlignmentFlag.AlignHCenter)
         controls.addWidget(self.pause_button)
         controls.addWidget(self.stop_button)
         controls.addWidget(self.camera_button)
@@ -1135,6 +1138,7 @@ class MainWindow(QMainWindow):
             self.clock.start(1000)
             self.live_badge.show()
             self.video.setStyleSheet("border: 2px solid #ff3b30;")
+            self.mascot.setPixmap(self._mascot_live)
             self._refresh_icon()
         elif not live and self._live:
             self._live = False
@@ -1143,6 +1147,7 @@ class MainWindow(QMainWindow):
             self.clock.stop()
             self.live_badge.hide()
             self.video.setStyleSheet("")
+            self.mascot.setPixmap(self._mascot_idle)
             self._refresh_icon()
             self.set_paused(False)
 
