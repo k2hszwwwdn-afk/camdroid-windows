@@ -26,6 +26,15 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
+if os.name == "nt":
+    # The Windows build has no console, so every helper process (ffmpeg, adb) would flash its own window.
+    class _QuietPopen(subprocess.Popen):
+        def __init__(self, *args, **kwargs) -> None:
+            kwargs.setdefault("creationflags", subprocess.CREATE_NO_WINDOW)
+            super().__init__(*args, **kwargs)
+
+    subprocess.Popen = _QuietPopen
+
 PORT = 4748
 WIDTH, HEIGHT = 3840, 2160
 VIRTUAL_CAMERA_LABELS = ("CamDroid", "PhoneCam")  # v4l2loopback card labels; install.sh sets "CamDroid"
